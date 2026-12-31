@@ -49,7 +49,7 @@ apiVersion: kubelet.config.k8s.io/v1beta1
 cgroupDriver: "systemd"
 ```
 
-kubeadm users should also see [the kubeadm documentation](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/configure-cgroup-driver/).
+kubeadm users should also see [the kubeadm documentation](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/#configuring-a-cgroup-driver).
 
 > Note: Kubernetes v1.28 supports automatic detection of the cgroup driver as
 > an alpha feature. With the `KubeletCgroupDriverFromCRI` kubelet feature gate
@@ -57,12 +57,22 @@ kubeadm users should also see [the kubeadm documentation](https://kubernetes.io/
 > runtime and the `KubeletConfiguration` configuration step above is not
 > needed.
 >
-> When determining the cgroup driver, containerd uses the `SystemdCgroup`
-> setting from runc-based runtime classes, starting from the default runtime
-> class. If no runc-based runtime classes have been configured containerd
-> relies on auto-detection based on determining if systemd is running.
-> Note that all runc-based runtime classes should be configured to have the
-> same `SystemdCgroup` setting in order to avoid unexpected behavior.
+> When determining the cgroup driver, containerd inspects the runtime classes
+> in order, starting from the default runtime class:
+>
+> - For runc-based runtime classes (`io.containerd.runc.v2`), containerd reads
+>   the `SystemdCgroup` field from the runtime's `options` block.
+> - For generic shims that use `runtimeoptions/v1` (e.g. `io.containerd.runsc.v1`
+>   for gVisor), containerd reads the cgroup driver from the shim's config file
+>   (`ConfigPath`) or inline config body (`ConfigBody`). It first looks for a
+>   top-level `SystemdCgroup` key (boolean), then for
+>   `[runsc_config] systemd-cgroup` which the runsc shim stores as a TOML string
+>   (`"true"` or `"false"`).
+> - If no runtime class provides cgroup driver information, containerd falls back
+>   to auto-detection based on whether systemd is running.
+>
+> Note that all runtime classes should be configured with the same cgroup driver
+> setting in order to avoid unexpected behavior.
 >
 > The automatic cgroup driver configuration for kubelet feature is supported in
 > containerd v2.0 and later.
@@ -172,6 +182,7 @@ To configure Transfer Service, use the following settings in your config.toml:
 [plugins.'io.containerd.transfer.v1.local']
   # Transfer service specific configurations
   max_concurrent_downloads = 3
+  ignore_descriptor_urls = false
   unpack_config = { ... }
 ```
 
@@ -198,7 +209,9 @@ There are some differences in how image pull configurations are specified betwee
 | Registry Settings | ✅ All supported | ⚠️ Only ConfigPath and Headers supported<br>(Mirrors, Configs, Auths not supported, also deprecated) |
 | ImageDecryption | ❌ Disabled | ❌ Disabled |
 | MaxConcurrentDownloads | ✅ Uses CRI Image config | ⚠️ Must be configured in transfer service plugin: `plugins."io.containerd.transfer.v1.local"` |
-| ImagePullWithSyncFs | ✅ Supported | ❌ Not Supported |
+| IgnoreDescriptorURLs | ✅ Uses CRI Image config | ⚠️ Must be configured in transfer service plugin: `plugins."io.containerd.transfer.v1.local"` |
+| ImagePullWithSyncFs | ✅ Supported | ⚠️ Must be configured in transfer service plugin: `plugins."io.containerd.transfer.v1.local"` as `sync_fs` |
+| EnforceLocalPullDestinationPolicy | ✅ Supported | ⚠️ Must be configured in transfer service plugin: `plugins."io.containerd.transfer.v1.local"` as `enforce_destination_policy` |
 | StatsCollectPeriod | ✅ Supported | ✅ Supported |
 
 To ensure compatibility, ***containerd 2.1 automatically detects configuration conflicts and falls back to local image pull mode when necessary***.
@@ -211,7 +224,7 @@ If you have any of the following configurations in your CRI image config, contai
 - `Registry.Configs` is configured
 - `Registry.Auths` is configured
 - `MaxConcurrentDownloads != 3`
-- `ImagePullWithSyncFs = true`
+- `IgnoreDescriptorURLs = true`
 
 The warning message will indicate which configuration option triggered the fallback and provide guidance on how to properly configure the option when using the Transfer Service.
 
@@ -238,10 +251,12 @@ version = 3
     disable_snapshot_annotations = true
     discard_unpacked_layers = false
     max_concurrent_downloads = 3
+    ignore_descriptor_urls = false
     image_pull_progress_timeout = '5m0s'
     image_pull_with_sync_fs = false
     stats_collect_period = 10
     use_local_image_pull = false
+    enforce_local_pull_destination_policy = true
 
     [plugins.'io.containerd.cri.v1.images'.pinned_images]
       sandbox = 'registry.k8s.io/pause:3.10.2'
@@ -531,7 +546,8 @@ version = 2
       runtime_path = ""
 
       # pod_annotations is a list of pod annotations passed to both pod
-      # sandbox as well as container OCI annotations. Pod_annotations also
+      # sandbox as well as container OCI annotations, and to the sandbox
+      # controller when the sandbox is created. Pod_annotations also
       # supports golang path match pattern - https://golang.org/pkg/path/#Match.
       # e.g. ["runc.com.*"], ["*.runc.com"], ["runc.com/*"].
       #
@@ -560,6 +576,7 @@ version = 2
       privileged_without_host_devices_all_devices_allowed = false
 
       # cgroup_writable field enables the support for writable cgroups in unprivileged containers with cgroup v2 enabled. When disabled, the cgroup interface (/sys/fs/cgroup) is mounted as read-only, preventing containers from managing their own cgroup hierarchies.
+      # This setting applies only when the CRI cgroup_mount_mode is CGROUP_MOUNT_MODE_UNSPECIFIED.
       cgroup_writable = false
 
       # base_runtime_spec is a file path to a JSON file with the OCI spec that will be used as the base spec that all
@@ -588,7 +605,7 @@ version = 2
 
       # sandboxer is the sandbox controller for the runtime.
       # The default sandbox controller is the podsandbox controller, which create a "pause" container as a sandbox.
-      # We can create our own "shim" sandbox controller by implementing the sandbox api defined in runtime/sandbox/v1/sandbox.proto in our shim, and specifiy the sandboxer to "shim" here.
+      # We can create our own "shim" sandbox controller by implementing the sandbox api defined in runtime/sandbox/v1/sandbox.proto in our shim, and specify the sandboxer to "shim" here.
       # We can also run a grpc or ttrpc server to serve the sandbox controller API defined in services/sandbox/v1/sandbox.proto, and define a ProxyPlugin of "sandbox" type, and specify the name of the ProxyPlugin here.
       sandboxer = ""
 
@@ -736,6 +753,8 @@ server = "https://192.168.12.34:5000"
 ```
 
 See [`docs/hosts.md`](https://github.com/containerd/containerd/blob/main/docs/hosts.md) for the further information.
+
+`enforce_local_pull_destination_policy` under `[plugins."io.containerd.cri.v1.images"]` (default `true`) enforces the destination policy on outbound registry HTTP requests for local CRI image pulls (when `use_local_image_pull = true` or when containerd falls back to local pull). CRI pulls through the transfer service use `[plugins."io.containerd.transfer.v1.local"].enforce_destination_policy`. Setting `enforce_local_pull_destination_policy = false` selects report-only mode, which logs warnings and allows requests to proceed. Requests denied directly by the destination policy fail with gRPC `FailedPrecondition`. Fallback paths may return `NotFound` or another fallback error. See [`docs/destination-policy.md`](../destination-policy.md) for scheme and IP address class rules, proxy handling, and affected topologies.
 
 ## Untrusted Workload
 

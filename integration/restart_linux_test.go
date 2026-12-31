@@ -27,6 +27,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
+
+	"github.com/containerd/containerd/v2/integration/internal/daemon"
 )
 
 func TestContainerdRestartSandboxRecover(t *testing.T) {
@@ -82,35 +84,43 @@ func TestContainerdRestartSandboxRecover(t *testing.T) {
 }
 
 func TestReload100Pods(t *testing.T) {
-	workDir := t.TempDir()
+	ctrd := daemon.Run(t, daemon.Config{
+		Dir:    t.TempDir(),
+		Binary: *containerdBin,
+		ConfigTOML: fmt.Appendf(nil, `
+version = 3
 
-	currentReleaseCtrdDefaultConfig(t, workDir)
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+%s
+`, RuncHandlerConfig("")),
+	}, daemon.CRIReady)
 
-	ctrd := newCtrdProc(t, *containerdBin, workDir, []string{})
-
-	logPath := ctrd.logPath()
-	t.Cleanup(func() {
-		if t.Failed() {
-			dumpFileContent(t, logPath)
+	podDirs := []string{"io.containerd.runtime.v2.task"}
+	if *sandboxShim != "" {
+		// The bundles, and the root filesystems that the shim creates.
+		podDirs = []string{
+			"io.containerd.sandbox.controller.v1.shim",
+			"sandboxed-runc/io.containerd.sandbox.controller.v1.shim",
 		}
-
+	}
+	t.Cleanup(func() {
 		t.Log("Ensure there is no leaky state dir after test")
-		assert.NoError(t, os.Remove(filepath.Join(workDir, "state", "io.containerd.runtime.v2.task", "k8s.io")))
+		for _, dir := range podDirs {
+			assert.NoError(t, os.Remove(filepath.Join(ctrd.StateDir(), dir, "k8s.io")))
+		}
 	})
-	require.NoError(t, ctrd.isReady())
 
 	podCtxs := []*podTCtx{}
 	defer func() {
 		for _, p := range podCtxs {
 			p.stop(true)
 		}
-		assert.NoError(t, ctrd.kill(syscall.SIGTERM))
-		assert.NoError(t, ctrd.wait(5*time.Minute))
+		assert.NoError(t, stopCtrd(ctrd))
 	}()
 
 	for i := range 100 {
 		podCtx := newPodTCtx(t,
-			ctrd.criRuntimeService(t),
+			newCRIRuntimeService(t, ctrd.Address()),
 			fmt.Sprintf("test-restart-%d", i),
 			"sandbox",
 			WithHostNetwork)
@@ -118,9 +128,14 @@ func TestReload100Pods(t *testing.T) {
 		podCtxs = append(podCtxs, podCtx)
 	}
 
-	assert.NoError(t, ctrd.kill(syscall.SIGTERM))
-	assert.NoError(t, ctrd.wait(5*time.Minute))
+	assert.NoError(t, stopCtrd(ctrd))
+	require.NoError(t, startCtrd(ctrd))
 
-	ctrd = newCtrdProc(t, *containerdBin, workDir, []string{})
-	require.NoError(t, ctrd.isReady())
+	rSvc := newCRIRuntimeService(t, ctrd.Address())
+	for _, p := range podCtxs {
+		status, err := rSvc.PodSandboxStatus(p.id)
+		require.NoError(t, err)
+		require.Equal(t, p.id, status.GetId())
+		require.Equal(t, runtime.PodSandboxState_SANDBOX_READY, status.GetState())
+	}
 }

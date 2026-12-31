@@ -28,6 +28,8 @@ import (
 
 	api "github.com/containerd/containerd/api/services/sandbox/v1"
 	apitypes "github.com/containerd/containerd/api/types"
+	"github.com/containerd/errdefs"
+	"github.com/containerd/typeurl/v2"
 	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -40,6 +42,7 @@ import (
 type stubController struct {
 	lastCreateSandbox sandbox.Sandbox
 	lastCreateOpts    sandbox.CreateOptions
+	lastPlatformID    string
 	lastStopID        string
 	lastWaitID        string
 	lastStatusID      string
@@ -51,6 +54,13 @@ type stubController struct {
 	lastUpdateSandbox sandbox.Sandbox
 	lastUpdateFields  []string
 
+	lastCheckpointID   string
+	lastCheckpointOpts sandbox.CheckpointOptions
+	lastRestoreOpts    sandbox.RestoreOptions
+	checkpointErr      error
+	restoreErr         error
+
+	platformErr error
 	createErr   error
 	startErr    error
 	stopErr     error
@@ -63,6 +73,10 @@ type stubController struct {
 
 var createdAt = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 var exitedAt = time.Date(2025, 1, 1, 0, 1, 0, 0, time.UTC)
+
+var restoredAttachments = &apitypes.SandboxAttachments{
+	LinuxNamespaces: []*apitypes.LinuxNamespace{{Type: "ipc", Scope: apitypes.LinuxNamespace_SCOPE_SANDBOX, Path: "/ns/ipc"}},
+}
 
 func (s *stubController) Create(_ context.Context, sb sandbox.Sandbox, opts ...sandbox.CreateOpt) error {
 	s.lastCreateSandbox = sb
@@ -85,11 +99,24 @@ func (s *stubController) Start(_ context.Context, id string) (sandbox.Controller
 		Pid:       42,
 		CreatedAt: createdAt,
 		Labels:    map[string]string{"env": "test"},
+		Address:   "ttrpc+unix:///run/sb-1.sock",
+		Version:   3,
+		Spec:      &anypb.Any{TypeUrl: "spec"},
 	}, nil
 }
 
-func (s *stubController) Platform(_ context.Context, _ string) (imagespec.Platform, error) {
-	return imagespec.Platform{OS: "linux", Architecture: "amd64"}, nil
+func (s *stubController) Platform(_ context.Context, id string) (imagespec.Platform, error) {
+	s.lastPlatformID = id
+	if s.platformErr != nil {
+		return imagespec.Platform{}, s.platformErr
+	}
+	return imagespec.Platform{
+		OS:           "windows",
+		Architecture: "arm64",
+		Variant:      "v8",
+		OSVersion:    "10.0.20348",
+		OSFeatures:   []string{"win32k"},
+	}, nil
 }
 
 func (s *stubController) Stop(_ context.Context, id string, _ ...sandbox.StopOpt) error {
@@ -119,6 +146,8 @@ func (s *stubController) Status(_ context.Context, id string, verbose bool) (san
 		CreatedAt: createdAt,
 		ExitedAt:  exitedAt,
 		Extra:     s.statusExtra,
+		Address:   "ttrpc+unix:///run/sb-1.sock",
+		Version:   3,
 	}, nil
 }
 
@@ -140,6 +169,34 @@ func (s *stubController) Update(_ context.Context, id string, sb sandbox.Sandbox
 	s.lastUpdateSandbox = sb
 	s.lastUpdateFields = fields
 	return s.updateErr
+}
+
+func (s *stubController) Checkpoint(_ context.Context, id string, opts sandbox.CheckpointOptions) (sandbox.CheckpointResult, error) {
+	s.lastCheckpointID = id
+	s.lastCheckpointOpts = opts
+	if s.checkpointErr != nil {
+		return sandbox.CheckpointResult{}, s.checkpointErr
+	}
+	return sandbox.CheckpointResult{
+		Annotations: map[string]string{"runtime": "test"},
+	}, nil
+}
+
+func (s *stubController) Restore(_ context.Context, id string, opts sandbox.RestoreOptions) (sandbox.ControllerInstance, error) {
+	s.lastRestoreOpts = opts
+	if s.restoreErr != nil {
+		return sandbox.ControllerInstance{}, s.restoreErr
+	}
+	return sandbox.ControllerInstance{
+		SandboxID: id,
+		Pid:       42,
+		CreatedAt: createdAt,
+		Labels:    map[string]string{"env": "test"},
+		Address:   "ttrpc+unix:///run/sb-1.sock",
+		Version:   3,
+
+		Attachments: restoredAttachments,
+	}, nil
 }
 
 func newTestService(t *testing.T) (*controllerService, *stubController) {
@@ -242,6 +299,22 @@ func TestCreate(t *testing.T) {
 		assert.Equal(t, "val", ctrl.lastCreateSandbox.Labels["key"])
 	})
 
+	t.Run("accepts a Sandbox proto without a runtime", func(t *testing.T) {
+		svc, ctrl := newTestService(t)
+
+		_, err := svc.Create(nsCtx(), &api.ControllerCreateRequest{
+			SandboxID: "sb-2",
+			Sandboxer: "test",
+			Sandbox: &apitypes.Sandbox{
+				SandboxID: "sb-2",
+				Config:    &apitypes.SandboxConfig{Hostname: "pod"},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "pod", ctrl.lastCreateSandbox.Config.GetHostname())
+		assert.Empty(t, ctrl.lastCreateSandbox.Runtime.Name)
+	})
+
 	t.Run("propagates controller error", func(t *testing.T) {
 		svc, ctrl := newTestService(t)
 		ctrl.createErr = fmt.Errorf("disk full")
@@ -266,6 +339,38 @@ func TestStart(t *testing.T) {
 		assert.Equal(t, "sb-1", resp.SandboxID)
 		assert.Equal(t, uint32(42), resp.Pid)
 		assert.Equal(t, "test", resp.Labels["env"])
+		assert.Equal(t, "ttrpc+unix:///run/sb-1.sock", resp.GetAddress())
+		assert.Equal(t, uint32(3), resp.GetVersion())
+		assert.Equal(t, "spec", resp.GetSpec().GetTypeUrl())
+	})
+}
+
+func TestPlatform(t *testing.T) {
+	t.Run("returns platform fields from controller", func(t *testing.T) {
+		svc, ctrl := newTestService(t)
+
+		resp, err := svc.Platform(nsCtx(), &api.ControllerPlatformRequest{
+			SandboxID: "sb-1",
+			Sandboxer: "test",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "sb-1", ctrl.lastPlatformID)
+		assert.Equal(t, "windows", resp.GetPlatform().GetOS())
+		assert.Equal(t, "arm64", resp.GetPlatform().GetArchitecture())
+		assert.Equal(t, "v8", resp.GetPlatform().GetVariant())
+		assert.Equal(t, "10.0.20348", resp.GetPlatform().GetOsVersion())
+		assert.Equal(t, []string{"win32k"}, resp.GetPlatform().GetOsFeatures())
+	})
+
+	t.Run("propagates controller error", func(t *testing.T) {
+		svc, ctrl := newTestService(t)
+		ctrl.platformErr = errdefs.ErrNotFound
+
+		_, err := svc.Platform(nsCtx(), &api.ControllerPlatformRequest{
+			SandboxID: "sb-1",
+			Sandboxer: "test",
+		})
+		assert.Equal(t, codes.NotFound, status.Code(err))
 	})
 }
 
@@ -309,6 +414,8 @@ func TestStatus(t *testing.T) {
 		assert.Equal(t, "sb-1", resp.SandboxID)
 		assert.Equal(t, "ready", resp.State)
 		assert.Equal(t, uint32(42), resp.Pid)
+		assert.Equal(t, "ttrpc+unix:///run/sb-1.sock", resp.GetAddress())
+		assert.Equal(t, uint32(3), resp.GetVersion())
 		assert.True(t, ctrl.lastStatusVerbose)
 	})
 
@@ -397,5 +504,97 @@ func TestUpdate(t *testing.T) {
 			Sandboxer: "test",
 		})
 		require.Error(t, err)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
+}
+
+func TestCheckpoint(t *testing.T) {
+	t.Run("forwards the request to controller and returns the result", func(t *testing.T) {
+		svc, ctrl := newTestService(t)
+		feature := &anypb.Any{TypeUrl: "feature", Value: []byte("f")}
+
+		resp, err := svc.Checkpoint(nsCtx(), &api.ControllerCheckpointRequest{
+			SandboxID:   "sb-1",
+			Sandboxer:   "test",
+			Path:        "/checkpoints/sb-1",
+			Containers:  []*apitypes.CheckpointSandboxContainer{{ID: "c1", Name: "app"}},
+			Annotations: map[string]string{"key": "value"},
+			Extensions:  map[string]*anypb.Any{"io.example.feature": feature},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "sb-1", ctrl.lastCheckpointID)
+		assert.Equal(t, sandbox.CheckpointOptions{
+			Path:        "/checkpoints/sb-1",
+			Containers:  []sandbox.CheckpointContainer{{ID: "c1", Name: "app"}},
+			Annotations: map[string]string{"key": "value"},
+			Extensions:  map[string]typeurl.Any{"io.example.feature": feature},
+		}, ctrl.lastCheckpointOpts)
+
+		assert.Equal(t, map[string]string{"runtime": "test"}, resp.GetAnnotations())
+	})
+
+	t.Run("returns Unimplemented when controller does not support it", func(t *testing.T) {
+		svc, ctrl := newTestService(t)
+		ctrl.checkpointErr = errdefs.ErrNotImplemented
+
+		_, err := svc.Checkpoint(nsCtx(), &api.ControllerCheckpointRequest{
+			SandboxID: "sb-1",
+			Sandboxer: "test",
+		})
+		assert.Equal(t, codes.Unimplemented, status.Code(err))
+	})
+}
+
+func TestRestore(t *testing.T) {
+	t.Run("forwards the request to controller and returns the result", func(t *testing.T) {
+		svc, ctrl := newTestService(t)
+		feature := &anypb.Any{TypeUrl: "feature", Value: []byte("f")}
+
+		resp, err := svc.Restore(nsCtx(), &api.ControllerRestoreRequest{
+			SandboxID:   "sb-1",
+			Sandboxer:   "test",
+			Path:        "/checkpoints/sb-1",
+			Containers:  []*apitypes.RestoreSandboxContainer{{ID: "c2", Name: "app"}},
+			Annotations: map[string]string{"key": "value"},
+			Extensions:  map[string]*anypb.Any{"io.example.feature": feature},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, sandbox.RestoreOptions{
+			Path:        "/checkpoints/sb-1",
+			Containers:  []sandbox.RestoreContainer{{ID: "c2", Name: "app"}},
+			Annotations: map[string]string{"key": "value"},
+			Extensions:  map[string]typeurl.Any{"io.example.feature": feature},
+		}, ctrl.lastRestoreOpts)
+
+		assert.Equal(t, "sb-1", resp.GetSandboxID())
+		assert.Equal(t, uint32(42), resp.GetPid())
+		assert.Equal(t, createdAt, resp.GetCreatedAt().AsTime())
+		assert.Equal(t, map[string]string{"env": "test"}, resp.GetLabels())
+		assert.Equal(t, "ttrpc+unix:///run/sb-1.sock", resp.GetAddress())
+		assert.Equal(t, uint32(3), resp.GetVersion())
+		assert.Equal(t, restoredAttachments, resp.GetAttachments())
+	})
+
+	t.Run("returns Unimplemented when controller does not support it", func(t *testing.T) {
+		svc, ctrl := newTestService(t)
+		ctrl.restoreErr = errdefs.ErrNotImplemented
+
+		_, err := svc.Restore(nsCtx(), &api.ControllerRestoreRequest{
+			SandboxID: "sb-1",
+			Sandboxer: "test",
+		})
+		assert.Equal(t, codes.Unimplemented, status.Code(err))
+	})
+}
+
+func TestCheckpointRestoreEmptyRequest(t *testing.T) {
+	svc, ctrl := newTestService(t)
+
+	_, err := svc.Checkpoint(nsCtx(), &api.ControllerCheckpointRequest{SandboxID: "sb-1", Sandboxer: "test"})
+	require.NoError(t, err)
+	assert.Equal(t, sandbox.CheckpointOptions{}, ctrl.lastCheckpointOpts)
+
+	_, err = svc.Restore(nsCtx(), &api.ControllerRestoreRequest{SandboxID: "sb-1", Sandboxer: "test"})
+	require.NoError(t, err)
+	assert.Equal(t, sandbox.RestoreOptions{}, ctrl.lastRestoreOpts)
 }

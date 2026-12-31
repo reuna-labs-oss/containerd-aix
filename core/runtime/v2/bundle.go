@@ -19,10 +19,12 @@ package v2
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
+	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/containerd/typeurl/v2"
 	"github.com/opencontainers/runtime-spec/specs-go"
@@ -34,6 +36,8 @@ import (
 )
 
 // LoadBundle loads an existing bundle from disk
+//
+// Deprecated: containerd no longer loads shims through a Bundle.
 func LoadBundle(ctx context.Context, root, id string) (*Bundle, error) {
 	ns, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
@@ -75,6 +79,9 @@ func NewBundle(ctx context.Context, root, state, id string, spec typeurl.Any) (b
 		return nil, err
 	}
 	if err := os.Mkdir(b.Path, 0700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("bundle for %s: %w", id, errdefs.ErrAlreadyExists)
+		}
 		return nil, err
 	}
 	if typeurl.Is(spec, &specs.Spec{}) {
@@ -102,8 +109,8 @@ func NewBundle(ctx context.Context, root, state, id string, spec typeurl.Any) (b
 		}
 	}
 	paths = append(paths, work)
-	// symlink workdir
-	if err := os.Symlink(work, filepath.Join(b.Path, "work")); err != nil {
+	// create work link (symlink on unix, junction on windows)
+	if err := createWorkLink(work, b.Path); err != nil {
 		return nil, err
 	}
 	// Spec may be nil for some sandboxers that do not initialize the spec, for
@@ -144,15 +151,22 @@ type Bundle struct {
 
 // Delete a bundle atomically
 func (b *Bundle) Delete() error {
-	work, werr := os.Readlink(filepath.Join(b.Path, "work"))
-	rootfs := filepath.Join(b.Path, "rootfs")
+	return deleteDir(b.Path)
+}
+
+// deleteDir removes a shim's working directory. For a task this is also its
+// bundle, so the rootfs mount and the work directory, when there are any, go
+// with it.
+func deleteDir(path string) error {
+	work, werr := resolveWorkLink(path)
+	rootfs := filepath.Join(path, "rootfs")
 	if err := mount.UnmountRecursive(rootfs, 0); err != nil {
 		return fmt.Errorf("unmount rootfs %s: %w", rootfs, err)
 	}
 	if err := os.Remove(rootfs); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove bundle rootfs: %w", err)
 	}
-	err := atomicDelete(b.Path)
+	err := atomicDelete(path)
 	if err == nil {
 		if werr == nil {
 			return atomicDelete(work)

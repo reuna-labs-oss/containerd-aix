@@ -66,15 +66,33 @@ service Sandbox {
   // return a `github.com/containerd/errdefs.ErrNotImplemented` error (gRPC
   // `codes.Unimplemented`), which callers are expected to tolerate.
   rpc UpdateSandbox(UpdateSandboxRequest) returns (UpdateSandboxResponse);
+
+  // CheckpointSandbox saves the state of a started sandbox and the selected
+  // containers to a directory.
+  // Implementing this RPC is optional. A shim that does not support
+  // checkpoints returns `codes.Unimplemented`.
+  rpc CheckpointSandbox(CheckpointSandboxRequest) returns (CheckpointSandboxResponse);
+
+  // RestoreSandbox starts a created sandbox from a checkpoint, in place of
+  // StartSandbox. The checkpoint can come from a different sandbox.
+  // Implementing this RPC is optional. A shim that does not support
+  // checkpoints returns `codes.Unimplemented`.
+  rpc RestoreSandbox(RestoreSandboxRequest) returns (RestoreSandboxResponse);
 }
 
 message CreateSandboxRequest {
   string sandbox_id = 1;
   string bundle_path = 2;
   repeated containerd.types.Mount rootfs = 3;
-  google.protobuf.Any options = 4;
-  string netns_path = 5;
+  // Deprecated: use `sandbox.config` instead.
+  google.protobuf.Any options = 4 [deprecated = true];
+  // Deprecated: use `sandbox.config.netns_path` instead.
+  string netns_path = 5 [deprecated = true];
   map<string, string> annotations = 6;
+  // Sandbox is the sandbox metadata object as stored by containerd, including
+  // its config and extensions. Its sandbox_id is the same as sandbox_id of
+  // the request.
+  containerd.types.Sandbox sandbox = 7;
 }
 
 message CreateSandboxResponse {}
@@ -86,7 +104,11 @@ message StartSandboxRequest {
 message StartSandboxResponse {
   uint32 pid = 1;
   google.protobuf.Timestamp created_at = 2;
-  google.protobuf.Any spec = 3;
+  // Deprecated: use `attachments` instead.
+  google.protobuf.Any spec = 3 [deprecated = true];
+  // Attachments are the sandbox-level mounts and namespaces. The caller, such
+  // as CRI, uses them for each container of the sandbox.
+  containerd.types.SandboxAttachments attachments = 4;
 }
 
 message PlatformRequest {
@@ -111,7 +133,7 @@ message UpdateSandboxRequest {
   // Deprecated: not set by containerd, use `sandbox` instead.
   map<string, string> annotations = 3 [deprecated = true];
   // Sandbox is the updated sandbox metadata object as stored by containerd,
-  // including its labels, spec and extensions.
+  // including its labels, config and extensions.
   containerd.types.Sandbox sandbox = 4;
   // Fields are the fieldpaths of `sandbox` that have been updated.
   // An empty list means the whole object should be considered updated.
@@ -141,7 +163,8 @@ message SandboxStatusResponse {
   map<string, string> info = 4;
   google.protobuf.Timestamp created_at = 5;
   google.protobuf.Timestamp exited_at = 6;
-  google.protobuf.Any extra = 7;
+  // Deprecated: containerd does not use it.
+  google.protobuf.Any extra = 7 [deprecated = true];
 }
 
 message PingRequest {
@@ -162,4 +185,44 @@ message SandboxMetricsRequest {
 
 message SandboxMetricsResponse {
   containerd.types.Metric metrics = 1;
+}
+
+message CheckpointSandboxRequest {
+  string sandbox_id = 1;
+  // Path is an existing, empty local directory. The shim writes the
+  // checkpoint to this directory and does not write outside it.
+  string path = 2;
+  // Containers are the containers to include in the checkpoint.
+  repeated containerd.types.CheckpointSandboxContainer containers = 3;
+  // Annotations are additional key-value options for the checkpoint.
+  map<string, string> annotations = 4;
+  // Extensions are optional features, keyed by a unique name.
+  map<string, google.protobuf.Any> extensions = 5;
+}
+
+message CheckpointSandboxResponse {
+  // Annotations are additional key-value data about the checkpoint.
+  map<string, string> annotations = 1;
+}
+
+message RestoreSandboxRequest {
+  string sandbox_id = 1;
+  // Path is a directory that CheckpointSandbox wrote. The shim does not
+  // change the files in this directory.
+  string path = 2;
+  // Containers are the containers to restore into the sandbox. Their names
+  // must be the same set as the container names in the checkpoint.
+  repeated containerd.types.RestoreSandboxContainer containers = 3;
+  // Annotations are additional key-value options for the restore.
+  map<string, string> annotations = 4;
+  // Extensions are optional features, keyed by a unique name.
+  map<string, google.protobuf.Any> extensions = 5;
+}
+
+message RestoreSandboxResponse {
+  uint32 pid = 1;
+  google.protobuf.Timestamp created_at = 2;
+  // Attachments are the sandbox-level mounts and namespaces. The caller, such
+  // as CRI, uses them for each container of the sandbox.
+  containerd.types.SandboxAttachments attachments = 3;
 }

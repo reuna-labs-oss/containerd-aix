@@ -33,6 +33,8 @@ limitations under the License.
 package labels
 
 import (
+	"fmt"
+
 	clabels "github.com/containerd/containerd/v2/pkg/labels"
 )
 
@@ -43,6 +45,8 @@ const (
 	ImageLabelKey = criContainerdPrefix + ".image"
 	// ImageLabelValue is the label value indicating the image is managed by cri plugin.
 	ImageLabelValue = "managed"
+	// ImagePlatformLabelKey is the label key indicating the platform selected when pulling the image.
+	ImagePlatformLabelKey = criContainerdPrefix + ".image.platform"
 	// PinnedImageLabelKey is the label value indicating the image is pinned.
 	PinnedImageLabelKey = criContainerdPrefix + ".pinned"
 	// PinnedImageLabelValue is the label value indicating the image is pinned.
@@ -68,3 +72,9 @@ const (
 	// PodInfraContainerName is the Kubernetes container name used for infra containers.
 	PodInfraContainerName = "POD"
 )
+
+// Filter returns the containerd filter expression selecting the objects whose
+// label k has the value v.
+func Filter(k, v string) string {
+	return fmt.Sprintf("labels.%q==%q", k, v)
+}

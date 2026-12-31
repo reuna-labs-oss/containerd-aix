@@ -37,6 +37,12 @@ import (
 )
 
 func (ts *localTransferService) pull(ctx context.Context, ir transfer.ImageFetcher, is transfer.ImageStorer, tops *transfer.Config) error {
+	// A pull fetches the content as it is referenced, the content which has
+	// not been fetched yet must not be skipped as missing.
+	if s, ok := is.(transfer.ImageMissingSkipper); ok && s.SkipMissing() {
+		return fmt.Errorf("skipping missing content is not supported for pull: %w", errdefs.ErrInvalidArgument)
+	}
+
 	ctx, done, err := ts.withLease(ctx)
 	if err != nil {
 		return err
@@ -54,6 +60,8 @@ func (ts *localTransferService) pull(ctx context.Context, ir transfer.ImageFetch
 			transfer.WithConcurrentLayerFetchBuffer(ts.config.ConcurrentLayerFetchBuffer),
 			transfer.WithMaxConcurrentDownloads(ts.config.MaxConcurrentDownloads),
 			transfer.WithDownloadLimiter(ts.limiterD),
+			transfer.WithIgnoreDescriptorURLs(ts.config.IgnoreDescriptorURLs),
+			transfer.WithResolverStats(ts.config.ResolverStats),
 		)
 	}
 

@@ -27,11 +27,14 @@ import (
 
 	eventtypes "github.com/containerd/containerd/api/events"
 	api "github.com/containerd/containerd/api/services/sandbox/v1"
+	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
+	"github.com/containerd/typeurl/v2"
+	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/containerd/containerd/v2/core/events"
 	"github.com/containerd/containerd/v2/core/mount"
@@ -129,8 +132,8 @@ func (s *controllerService) Create(ctx context.Context, req *api.ControllerCreat
 		sb = sandbox.Sandbox{ID: req.GetSandboxID()}
 	}
 	err = ctrl.Create(ctx, sb,
-		sandbox.WithOptions(req.GetOptions()),
-		sandbox.WithNetNSPath(req.GetNetnsPath()),
+		sandbox.WithOptions(req.GetOptions()),     //nolint:staticcheck // deprecated, kept for backward compatibility
+		sandbox.WithNetNSPath(req.GetNetnsPath()), //nolint:staticcheck // deprecated, kept for backward compatibility
 		sandbox.WithRootFS(mount.FromProto(req.GetRootfs())),
 		sandbox.WithAnnotations(req.GetAnnotations()),
 	)
@@ -176,6 +179,26 @@ func (s *controllerService) Start(ctx context.Context, req *api.ControllerStartR
 		Pid:       inst.Pid,
 		CreatedAt: protobuf.ToTimestamp(inst.CreatedAt),
 		Labels:    inst.Labels,
+		Address:   inst.Address,
+		Version:   inst.Version,
+		Spec:      typeurl.MarshalProto(inst.Spec), //nolint:staticcheck // deprecated, used by podsandbox/ and by controllers that return no attachments
+
+		Attachments: inst.Attachments,
+	}, nil
+}
+
+func (s *controllerService) Platform(ctx context.Context, req *api.ControllerPlatformRequest) (*api.ControllerPlatformResponse, error) {
+	log.G(ctx).WithField("req", req).Debug("sandbox platform")
+	ctrl, err := s.getController(req.Sandboxer)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	platform, err := ctrl.Platform(ctx, req.GetSandboxID())
+	if err != nil {
+		return &api.ControllerPlatformResponse{}, errgrpc.ToGRPC(err)
+	}
+	return &api.ControllerPlatformResponse{
+		Platform: types.OCIPlatformToProto([]imagespec.Platform{platform})[0],
 	}, nil
 }
 
@@ -235,9 +258,11 @@ func (s *controllerService) Status(ctx context.Context, req *api.ControllerStatu
 		Pid:       cstatus.Pid,
 		State:     cstatus.State,
 		Info:      cstatus.Info,
+		Address:   cstatus.Address,
+		Version:   cstatus.Version,
 		CreatedAt: protobuf.ToTimestamp(cstatus.CreatedAt),
 		ExitedAt:  protobuf.ToTimestamp(cstatus.ExitedAt),
-		Extra:     extra,
+		Extra:     extra, //nolint:staticcheck // deprecated, kept for backward compatibility
 	}, nil
 }
 
@@ -274,11 +299,67 @@ func (s *controllerService) Update(
 		return nil, errgrpc.ToGRPC(err)
 	}
 	if req.Sandbox == nil {
-		return nil, errors.New("sandbox must not be nil")
+		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox must be set: %w", errdefs.ErrInvalidArgument))
 	}
 	err = ctrl.Update(ctx, req.SandboxID, sandbox.FromProto(req.Sandbox), req.Fields...)
 	if err != nil {
 		return &api.ControllerUpdateResponse{}, errgrpc.ToGRPC(err)
 	}
 	return &api.ControllerUpdateResponse{}, nil
+}
+
+func (s *controllerService) Checkpoint(ctx context.Context, req *api.ControllerCheckpointRequest) (*api.ControllerCheckpointResponse, error) {
+	log.G(ctx).WithField("req", req).Debug("checkpoint sandbox")
+	ctrl, err := s.getController(req.Sandboxer)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	res, err := ctrl.Checkpoint(ctx, req.GetSandboxID(), sandbox.CheckpointOptions{
+		Path:        req.GetPath(),
+		Containers:  sandbox.CheckpointContainersFromProto(req.GetContainers()),
+		Annotations: req.GetAnnotations(),
+		Extensions:  sandbox.ExtensionsFromProto(req.GetExtensions()),
+	})
+	if err != nil {
+		return &api.ControllerCheckpointResponse{}, errgrpc.ToGRPC(err)
+	}
+	return &api.ControllerCheckpointResponse{
+		Annotations: res.Annotations,
+	}, nil
+}
+
+func (s *controllerService) Restore(ctx context.Context, req *api.ControllerRestoreRequest) (*api.ControllerRestoreResponse, error) {
+	log.G(ctx).WithField("req", req).Debug("restore sandbox")
+	ctrl, err := s.getController(req.Sandboxer)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	inst, err := ctrl.Restore(ctx, req.GetSandboxID(), sandbox.RestoreOptions{
+		Path:        req.GetPath(),
+		Containers:  sandbox.RestoreContainersFromProto(req.GetContainers()),
+		Annotations: req.GetAnnotations(),
+		Extensions:  sandbox.ExtensionsFromProto(req.GetExtensions()),
+	})
+	if err != nil {
+		return &api.ControllerRestoreResponse{}, errgrpc.ToGRPC(err)
+	}
+
+	// The sandbox is running at this point. The client needs the response to
+	// manage it, so a failed publish is logged.
+	if err := s.publisher.Publish(ctx, "/sandboxes/start", &eventtypes.SandboxStart{
+		SandboxID: req.GetSandboxID(),
+	}); err != nil {
+		log.G(ctx).WithError(err).WithField("sandbox_id", req.GetSandboxID()).Error("failed to publish sandbox start event")
+	}
+
+	return &api.ControllerRestoreResponse{
+		SandboxID: inst.SandboxID,
+		Pid:       inst.Pid,
+		CreatedAt: protobuf.ToTimestamp(inst.CreatedAt),
+		Labels:    inst.Labels,
+		Address:   inst.Address,
+		Version:   inst.Version,
+
+		Attachments: inst.Attachments,
+	}, nil
 }

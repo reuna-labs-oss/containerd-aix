@@ -4,7 +4,7 @@ This guide is useful if you intend to contribute on containerd. Thanks for your
 effort. Every contribution is very appreciated.
 
 This doc includes:
-* [Getting started with GitHub Codespaces](#getting-started-with-gitHub-codespaces)
+* [Getting started with GitHub Codespaces](#getting-started-with-github-codespaces)
 * [Build requirements](#build-requirements)
 * [Build the development environment](#build-the-development-environment)
 * [Build containerd](#build-containerd)
@@ -61,7 +61,7 @@ Runc is the default container runtime used by `containerd` and is required to
 run containerd. While it is okay to download a `runc` binary and install that on
 the system, sometimes it is necessary to build runc directly when working with
 container runtime development. Make sure to follow the guidelines for versioning
-in [RUNC.md](/docs/RUNC.md) for the best results.
+in [RUNC.md](docs/RUNC.md) for the best results.
 
 > *Note*: Runc only supports Linux
 
@@ -128,7 +128,7 @@ to use `go mod` command to modify the dependencies. After modifition, you should
 and `go mod vendor` to ensure the `go.mod`, `go.sum` files and `vendor` directory are up to date.
 Changes to these files should become a single commit for a PR which relies on vendored updates.
 
-Please refer to [RUNC.md](/docs/RUNC.md) for the currently supported version of `runc` that is used by containerd.
+Please refer to [RUNC.md](docs/RUNC.md) for the currently supported version of `runc` that is used by containerd.
 
 > *Note*: On macOS, the containerd daemon can be built and run natively. However, as stated above, runc only supports linux.
 
@@ -265,6 +265,17 @@ A test that needs `root` calls `testutil.RequiresRoot`, which skips it unless
 `-test.root` is passed. `make test` skips those tests and still succeeds, so check
 whether the tests covering your change are among them. `make root-test` selects
 the packages that call the helper and runs them with `-test.root`.
+
+`make userns-root-test` runs the same tests as `make root-test`, as root inside
+an unprivileged user namespace created with
+`unshare --user --map-root-user --map-auto --mount`. It needs util-linux 2.38
+or later, `newuidmap`, `newgidmap`, and entries in `/etc/subuid` and `/etc/subgid`,
+but not real `root`.
+Packages that cannot run in a user namespace (e.g., ones that need
+loopback devices or device-mapper) are excluded with `USERNS_SKIP_PACKAGES`
+in the `Makefile`. Other tests that cannot run in a user namespace should skip
+when `userns.RunningInUserNS()` (`github.com/moby/sys/userns`) returns true,
+or when the host IDs they need are not mapped.
 
 To execute a specific test or set of tests you can use the `go test` capabilities
 without using the `Makefile` targets. The following examples show how to specify a test

@@ -41,6 +41,17 @@ xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs || :
 sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers \
   > /sys/fs/cgroup/cgroup.subtree_control
 
+# SANDBOXER is the sandbox controller, as in script/critest.sh.
+if [ "${SANDBOXER:-}" = "shim" ]; then
+  cat >> /etc/containerd/config.toml <<EOF
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+   runtime_type = "io.containerd.runc.v2"
+   runtime_path = "/usr/local/bin/containerd-shim-sandboxed-runc-v2"
+   sandboxer = "shim"
+   disable_pause_image_pull = true
+EOF
+fi
+
 if [ ! -z "$IS_SYSTEMD_CGROUP" ] && [ "$IS_SYSTEMD_CGROUP" = true ];then
   cat >> /etc/containerd/config.toml <<EOF
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
@@ -56,8 +67,11 @@ echo >&2 "Waiting for containerd"
 until ctr plugins list; do sleep 3; done
 
 if [ ! -z "$IS_SYSTEMD_CGROUP" ] && [ "$IS_SYSTEMD_CGROUP" = true ];then
-  critest "--ginkgo.skip=should prefer new apparmor field|should support apparmor field|should support deprecated apparmor_profile field|should support unsafe sysctls|should support safe sysctls|should allow privilege escalation when false|should terminate with exitCode 137 and reason OOMKilled"
-  /bin/bash /critest.sh exit
+  # Do not let `set -e` abort here: the exit code must be reported and the
+  # container powered off even when critest fails.
+  critest_exit_code=0
+  critest "--ginkgo.skip=should prefer new apparmor field|should support apparmor field|should support deprecated apparmor_profile field|should support unsafe sysctls|should support safe sysctls|should allow privilege escalation when false|should terminate with exitCode 137 and reason OOMKilled" || critest_exit_code=$?
+  /bin/bash /critest.sh exit "${critest_exit_code}"
 else
   exec "$@"
 fi

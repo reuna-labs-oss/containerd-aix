@@ -18,50 +18,31 @@ package integration
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/containerd/containerd/v2/integration/images"
+	"github.com/containerd/containerd/v2/integration/internal/daemon"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	criruntime "k8s.io/cri-api/pkg/apis/runtime/v1"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 func TestOOMEventMonitor(t *testing.T) {
-	workDir := t.TempDir()
-
-	rawCfg := fmt.Sprintf(`
+	ctrd := daemon.Run(t, daemon.Config{
+		Dir:    t.TempDir(),
+		Binary: filepath.Join(*buildDir, "containerd"),
+		ConfigTOML: fmt.Appendf(nil, `
 version = 3
 
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
-  runtime_type = "io.containerd.runc.v2"
-  runtime_path = "%s/containerd-shim-runc-v2"
-`, *buildDir)
-
-	err := os.WriteFile(
-		filepath.Join(workDir, "config.toml"),
-		[]byte(rawCfg),
-		0600,
-	)
-	require.NoError(t, err, "failed to create config")
-
-	ctrd := newCtrdProc(t, filepath.Join(*buildDir, "containerd"), workDir, []string{})
-
-	logPath := ctrd.logPath()
-	t.Cleanup(func() {
-		if t.Failed() {
-			dumpFileContent(t, logPath)
-		}
-	})
-	require.NoError(t, ctrd.isReady())
+%s
+`, RuncHandlerConfig(filepath.Join(*buildDir, "containerd-shim-runc-v2"))),
+	}, daemon.CRIReady)
 
 	var busyboxImage = images.Get(images.BusyBox)
-	pullImagesByCRI(t, ctrd.criImageService(t), busyboxImage)
+	pullImagesByCRI(t, newCRIImageService(t, ctrd.Address()), busyboxImage)
 
 	n := 8
 	podCtxs := []*podTCtx{}
@@ -70,15 +51,12 @@ version = 3
 		for _, p := range podCtxs {
 			p.stop(true)
 		}
-
-		assert.NoError(t, ctrd.kill(syscall.SIGTERM))
-		assert.NoError(t, ctrd.wait(5*time.Minute))
 	}()
 
 	t.Logf("Creating %d pod sandboxes", n)
 	for i := range n {
 		podCtx := newPodTCtx(t,
-			ctrd.criRuntimeService(t),
+			newCRIRuntimeService(t, ctrd.Address()),
 			fmt.Sprintf("test-oom-event-%d", i),
 			"sandbox",
 			WithHostNetwork)
@@ -96,7 +74,7 @@ version = 3
 			wg.Go(func() {
 
 				cntrID := podCtx.createContainer(fmt.Sprintf("round-%d-running", round), busyboxImage,
-					criruntime.ContainerState_CONTAINER_RUNNING,
+					runtimeapi.ContainerState_CONTAINER_RUNNING,
 					WithCommand(
 						"sh",
 						"-c",
@@ -111,13 +89,13 @@ version = 3
 				)
 
 				assert.NoError(t, Eventually(func() (bool, error) {
-					status, err := ctrd.criRuntimeService(t).ContainerStatus(cntrID)
+					status, err := newCRIRuntimeService(t, ctrd.Address()).ContainerStatus(cntrID)
 					if err != nil {
 						return false, err
 					}
 
 					state := status.GetState()
-					if state != criruntime.ContainerState_CONTAINER_EXITED {
+					if state != runtimeapi.ContainerState_CONTAINER_EXITED {
 						return false, nil
 					}
 
@@ -131,7 +109,7 @@ version = 3
 					return true, nil
 				}, time.Second, 90*time.Second), "wait for container %s to exit", cntrID)
 
-				assert.NoError(t, ctrd.criRuntimeService(t).RemoveContainer(cntrID), "failed to remove container %s", cntrID)
+				assert.NoError(t, newCRIRuntimeService(t, ctrd.Address()).RemoveContainer(cntrID), "failed to remove container %s", cntrID)
 			})
 		}
 		wg.Wait()

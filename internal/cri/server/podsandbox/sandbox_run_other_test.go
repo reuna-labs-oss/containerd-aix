@@ -1,4 +1,4 @@
-//go:build !windows && !linux
+//go:build !windows && !linux && !aix
 
 /*
    Copyright The containerd Authors.
@@ -29,10 +29,7 @@ import (
 
 func getRunPodSandboxTestData(_ criconfig.Config) (*runtime.PodSandboxConfig, *imagespec.ImageConfig, func(*testing.T, string, *runtimespec.Spec)) {
 	config := &runtime.PodSandboxConfig{}
-	imageConfig := &imagespec.ImageConfig{
-		// sandboxContainerSpecOpts requires at least one of Entrypoint or Cmd.
-		Cmd: []string{"/pause"},
-	}
+	imageConfig := &imagespec.ImageConfig{}
 	specCheck := func(t *testing.T, id string, spec *runtimespec.Spec) {
 	}
 	return config, imageConfig, specCheck

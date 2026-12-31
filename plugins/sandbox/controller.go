@@ -17,7 +17,9 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"github.com/containerd/log"
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
+	"github.com/containerd/ttrpc"
 	"github.com/containerd/typeurl/v2"
 	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
 
@@ -39,6 +42,7 @@ import (
 	"github.com/containerd/containerd/v2/core/runtime"
 	v2 "github.com/containerd/containerd/v2/core/runtime/v2"
 	"github.com/containerd/containerd/v2/core/sandbox"
+	"github.com/containerd/containerd/v2/pkg/protobuf"
 	"github.com/containerd/containerd/v2/plugins"
 )
 
@@ -82,7 +86,6 @@ func init() {
 			}
 
 			c := &controllerLocal{
-				root:      root,
 				state:     state,
 				shims:     shims,
 				publisher: publisher,
@@ -93,7 +96,6 @@ func init() {
 }
 
 type controllerLocal struct {
-	root      string
 	state     string
 	shims     *v2.ShimManager
 	publisher events.Publisher
@@ -102,10 +104,22 @@ type controllerLocal struct {
 var _ sandbox.Controller = (*controllerLocal)(nil)
 
 func (c *controllerLocal) cleanupShim(ctx context.Context, sandboxID string, svc runtimeAPI.TTRPCSandboxService) {
-	// Let the shim exit, then we can clean up the bundle after.
-	if _, sErr := svc.ShutdownSandbox(ctx, &runtimeAPI.ShutdownSandboxRequest{
+	// The caller's context may be the reason Create or Start failed, canceled
+	// or past its deadline; the cleanup must still run, so it keeps the values
+	// of that context (namespace, logger) but not its cancellation, and each
+	// step gets its own deadline instead.
+	ctx = context.WithoutCancel(ctx)
+
+	// Let the shim exit, then we can clean up the bundle after. The deadline
+	// leaves room for the shim to stop what it runs for the sandbox, which
+	// takes its own bounded wait. A closed connection means the shim exited
+	// before answering, as for Shutdown.
+	sctx, scancel := context.WithTimeout(ctx, 30*time.Second)
+	_, sErr := svc.ShutdownSandbox(sctx, &runtimeAPI.ShutdownSandboxRequest{
 		SandboxID: sandboxID,
-	}); sErr != nil {
+	})
+	scancel()
+	if sErr != nil && !errors.Is(sErr, ttrpc.ErrClosed) {
 		log.G(ctx).WithError(sErr).WithField("sandboxID", sandboxID).
 			Error("failed to shutdown sandbox")
 	}
@@ -124,27 +138,24 @@ func (c *controllerLocal) Create(ctx context.Context, info sandbox.Sandbox, opts
 	var coptions sandbox.CreateOptions
 	sandboxID := info.ID
 	for _, opt := range opts {
-		opt(&coptions)
+		if err := opt(&coptions); err != nil {
+			return err
+		}
 	}
 
 	if _, err := c.shims.Get(ctx, sandboxID); err == nil {
 		return fmt.Errorf("sandbox %s already running: %w", sandboxID, errdefs.ErrAlreadyExists)
 	}
 
-	bundle, err := v2.NewBundle(ctx, c.root, c.state, sandboxID, info.Spec)
-	if err != nil {
-		return err
+	// The shim manager accepts an absolute binary path in place of a
+	// runtime name.
+	runtimeName := info.Runtime.Name
+	if coptions.RuntimePath != "" {
+		runtimeName = coptions.RuntimePath
 	}
-	defer func() {
-		if retErr != nil {
-			bundle.Delete()
-		}
-	}()
-
-	shim, err := c.shims.Start(ctx, sandboxID, bundle, runtime.CreateOpts{
-		Spec:           info.Spec,
+	shim, err := c.shims.Start(ctx, sandboxID, c.state, runtime.CreateOpts{
 		RuntimeOptions: info.Runtime.Options,
-		Runtime:        info.Runtime.Name,
+		Runtime:        runtimeName,
 		TaskOptions:    nil,
 	})
 	if err != nil {
@@ -158,11 +169,12 @@ func (c *controllerLocal) Create(ctx context.Context, info sandbox.Sandbox, opts
 
 	if _, err := svc.CreateSandbox(ctx, &runtimeAPI.CreateSandboxRequest{
 		SandboxID:   sandboxID,
-		BundlePath:  shim.Bundle(),
+		BundlePath:  shim.WorkDir(),
 		Rootfs:      mount.ToProto(coptions.Rootfs),
-		Options:     typeurl.MarshalProto(coptions.Options),
-		NetnsPath:   coptions.NetNSPath,
+		Options:     typeurl.MarshalProto(coptions.Options),                 //nolint:staticcheck // deprecated, kept for backward compatibility
+		NetnsPath:   cmp.Or(coptions.NetNSPath, info.Config.GetNetnsPath()), //nolint:staticcheck // deprecated, kept for backward compatibility
 		Annotations: coptions.Annotations,
+		Sandbox:     sandbox.ToProto(&info),
 	}); err != nil {
 		c.cleanupShim(ctx, sandboxID, svc)
 		return fmt.Errorf("failed to create sandbox %s: %w", sandboxID, errgrpc.ToNative(err))
@@ -194,8 +206,20 @@ func (c *controllerLocal) Start(ctx context.Context, sandboxID string) (sandbox.
 		Address:   address,
 		Version:   uint32(version),
 		CreatedAt: resp.GetCreatedAt().AsTime(),
-		Spec:      resp.GetSpec(),
+		Spec:      resp.GetSpec(), //nolint:staticcheck // deprecated, used by podsandbox/ and by controllers that return no attachments
+
+		Attachments: resp.GetAttachments(),
 	}, nil
+}
+
+// shimError converts an error of a sandbox RPC. The connection closes when the
+// shim exits, for example because of a concurrent Shutdown. The controller then
+// has no instance of the sandbox, which it reports as ErrNotFound.
+func shimError(err error) error {
+	if errors.Is(err, ttrpc.ErrClosed) {
+		return fmt.Errorf("%w: %w", errdefs.ErrNotFound, err)
+	}
+	return errgrpc.ToNative(err)
 }
 
 func (c *controllerLocal) Platform(ctx context.Context, sandboxID string) (imagespec.Platform, error) {
@@ -206,7 +230,7 @@ func (c *controllerLocal) Platform(ctx context.Context, sandboxID string) (image
 
 	response, err := svc.Platform(ctx, &runtimeAPI.PlatformRequest{SandboxID: sandboxID})
 	if err != nil {
-		return imagespec.Platform{}, fmt.Errorf("failed to get sandbox platform: %w", errgrpc.ToNative(err))
+		return imagespec.Platform{}, fmt.Errorf("failed to get sandbox platform: %w", shimError(err))
 	}
 
 	var platform imagespec.Platform
@@ -237,7 +261,7 @@ func (c *controllerLocal) Stop(ctx context.Context, sandboxID string, opts ...sa
 	}
 
 	if _, err := svc.StopSandbox(ctx, req); err != nil {
-		err = errgrpc.ToNative(err)
+		err = shimError(err)
 		if !errdefs.IsNotFound(err) && !errdefs.IsUnavailable(err) {
 			return fmt.Errorf("failed to stop sandbox: %w", err)
 		}
@@ -252,8 +276,11 @@ func (c *controllerLocal) Shutdown(ctx context.Context, sandboxID string) error 
 		return err
 	}
 
+	// A shim may exit as soon as it has shut its sandbox down, before the
+	// response is read; a closed connection means the shutdown happened, as
+	// for the task Shutdown RPC.
 	_, err = svc.ShutdownSandbox(ctx, &runtimeAPI.ShutdownSandboxRequest{SandboxID: sandboxID})
-	if err != nil {
+	if err != nil && !errors.Is(err, ttrpc.ErrClosed) {
 		return fmt.Errorf("failed to shutdown sandbox: %w", errgrpc.ToNative(err))
 	}
 
@@ -284,14 +311,16 @@ func (c *controllerLocal) Wait(ctx context.Context, sandboxID string) (sandbox.E
 	}, nil
 }
 
+// Status reports the status of a sandbox from its shim. A sandbox whose shim
+// is gone, because it exited or was never started, is reported as
+// ErrNotFound. Callers can then tell a stopped sandbox from one this
+// controller does not have an instance for.
 func (c *controllerLocal) Status(ctx context.Context, sandboxID string, verbose bool) (sandbox.ControllerStatus, error) {
-	svc, err := c.getSandbox(ctx, sandboxID)
-	if errdefs.IsNotFound(err) {
-		return sandbox.ControllerStatus{
-			SandboxID: sandboxID,
-			ExitedAt:  time.Now(),
-		}, nil
+	shim, err := c.shims.Get(ctx, sandboxID)
+	if err != nil {
+		return sandbox.ControllerStatus{}, err
 	}
+	svc, err := sandbox.NewClient(shim.Client())
 	if err != nil {
 		return sandbox.ControllerStatus{}, err
 	}
@@ -301,12 +330,7 @@ func (c *controllerLocal) Status(ctx context.Context, sandboxID string, verbose 
 		Verbose:   verbose,
 	})
 	if err != nil {
-		return sandbox.ControllerStatus{}, fmt.Errorf("failed to query sandbox %s status: %w", sandboxID, err)
-	}
-
-	shim, err := c.shims.Get(ctx, sandboxID)
-	if err != nil {
-		return sandbox.ControllerStatus{}, fmt.Errorf("unable to find sandbox %q", sandboxID)
+		return sandbox.ControllerStatus{}, fmt.Errorf("failed to query sandbox %s status: %w", sandboxID, shimError(err))
 	}
 	address, version := shim.Endpoint()
 
@@ -315,9 +339,9 @@ func (c *controllerLocal) Status(ctx context.Context, sandboxID string, verbose 
 		Pid:       resp.GetPid(),
 		State:     resp.GetState(),
 		Info:      resp.GetInfo(),
-		CreatedAt: resp.GetCreatedAt().AsTime(),
-		ExitedAt:  resp.GetExitedAt().AsTime(),
-		Extra:     resp.GetExtra(),
+		CreatedAt: protobuf.FromTimestampOrZero(resp.GetCreatedAt()),
+		ExitedAt:  protobuf.FromTimestampOrZero(resp.GetExitedAt()),
+		Extra:     resp.GetExtra(), //nolint:staticcheck // deprecated, kept for backward compatibility
 		Address:   address,
 		Version:   uint32(version),
 	}, nil
@@ -331,7 +355,7 @@ func (c *controllerLocal) Metrics(ctx context.Context, sandboxID string) (*types
 	req := &runtimeAPI.SandboxMetricsRequest{SandboxID: sandboxID}
 	resp, err := sb.SandboxMetrics(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, shimError(err)
 	}
 	return resp.Metrics, nil
 }
@@ -355,10 +379,71 @@ func (c *controllerLocal) Update(
 	// Shims are not required to implement UpdateSandbox, in which case ttrpc
 	// answers with an unimplemented error that callers are expected to tolerate.
 	if _, err := svc.UpdateSandbox(ctx, req); err != nil {
-		return fmt.Errorf("failed to update sandbox %s: %w", sandboxID, errgrpc.ToNative(err))
+		return fmt.Errorf("failed to update sandbox %s: %w", sandboxID, shimError(err))
 	}
 
 	return nil
+}
+
+func (c *controllerLocal) Checkpoint(ctx context.Context, sandboxID string, opts sandbox.CheckpointOptions) (sandbox.CheckpointResult, error) {
+	svc, err := c.getSandbox(ctx, sandboxID)
+	if err != nil {
+		return sandbox.CheckpointResult{}, err
+	}
+
+	resp, err := svc.CheckpointSandbox(ctx, &runtimeAPI.CheckpointSandboxRequest{
+		SandboxID:   sandboxID,
+		Path:        opts.Path,
+		Containers:  sandbox.CheckpointContainersToProto(opts.Containers),
+		Annotations: opts.Annotations,
+		Extensions:  sandbox.ExtensionsToProto(opts.Extensions),
+	})
+	if err != nil {
+		return sandbox.CheckpointResult{}, fmt.Errorf("failed to checkpoint sandbox %s: %w", sandboxID, errgrpc.ToNative(err))
+	}
+
+	return sandbox.CheckpointResult{
+		Annotations: resp.GetAnnotations(),
+	}, nil
+}
+
+func (c *controllerLocal) Restore(ctx context.Context, sandboxID string, opts sandbox.RestoreOptions) (sandbox.ControllerInstance, error) {
+	shim, err := c.shims.Get(ctx, sandboxID)
+	if err != nil {
+		return sandbox.ControllerInstance{}, err
+	}
+
+	svc, err := sandbox.NewClient(shim.Client())
+	if err != nil {
+		return sandbox.ControllerInstance{}, err
+	}
+
+	resp, err := svc.RestoreSandbox(ctx, &runtimeAPI.RestoreSandboxRequest{
+		SandboxID:   sandboxID,
+		Path:        opts.Path,
+		Containers:  sandbox.RestoreContainersToProto(opts.Containers),
+		Annotations: opts.Annotations,
+		Extensions:  sandbox.ExtensionsToProto(opts.Extensions),
+	})
+	if err != nil {
+		err = errgrpc.ToNative(err)
+		// A shim that does not implement RestoreSandbox has not touched the
+		// sandbox, so the caller can still Start it.
+		if !errdefs.IsNotImplemented(err) {
+			c.cleanupShim(ctx, sandboxID, svc)
+		}
+		return sandbox.ControllerInstance{}, fmt.Errorf("failed to restore sandbox %s: %w", sandboxID, err)
+	}
+	address, version := shim.Endpoint()
+	return sandbox.ControllerInstance{
+		SandboxID: sandboxID,
+		Pid:       resp.GetPid(),
+		Address:   address,
+		Version:   uint32(version),
+		CreatedAt: resp.GetCreatedAt().AsTime(),
+
+		Attachments: resp.GetAttachments(),
+	}, nil
 }
 
 func (c *controllerLocal) getSandbox(ctx context.Context, id string) (runtimeAPI.TTRPCSandboxService, error) {

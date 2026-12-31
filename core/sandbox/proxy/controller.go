@@ -17,6 +17,7 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -24,11 +25,13 @@ import (
 	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/errdefs/pkg/errgrpc"
+	"github.com/containerd/log"
 	"github.com/containerd/typeurl/v2"
 	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/sandbox"
+	"github.com/containerd/containerd/v2/pkg/protobuf"
 )
 
 // remoteSandboxController is a low level GRPC client for containerd's sandbox controller service
@@ -47,14 +50,24 @@ func NewSandboxController(client api.ControllerClient, name string) sandbox.Cont
 func (s *remoteSandboxController) Create(ctx context.Context, sandboxInfo sandbox.Sandbox, opts ...sandbox.CreateOpt) error {
 	var options sandbox.CreateOptions
 	for _, opt := range opts {
-		opt(&options)
+		if err := opt(&options); err != nil {
+			return err
+		}
+	}
+	if options.RuntimePath != "" {
+		// ControllerCreateRequest has no field for it; the remote controller
+		// starts whatever the runtime name resolves to.
+		log.G(ctx).WithFields(log.Fields{
+			"runtime_path": options.RuntimePath,
+			"runtime":      sandboxInfo.Runtime.Name,
+		}).Warn("runtime path is not forwarded to a remote sandbox controller, which resolves the runtime name instead")
 	}
 	apiSandbox := sandbox.ToProto(&sandboxInfo)
 	_, err := s.client.Create(ctx, &api.ControllerCreateRequest{
 		SandboxID:   sandboxInfo.ID,
 		Rootfs:      mount.ToProto(options.Rootfs),
-		Options:     typeurl.MarshalProto(options.Options),
-		NetnsPath:   options.NetNSPath,
+		Options:     typeurl.MarshalProto(options.Options),                        //nolint:staticcheck // deprecated, kept for backward compatibility
+		NetnsPath:   cmp.Or(options.NetNSPath, sandboxInfo.Config.GetNetnsPath()), //nolint:staticcheck // deprecated, kept for backward compatibility
 		Annotations: options.Annotations,
 		Sandbox:     apiSandbox,
 		Sandboxer:   s.sandboxerName,
@@ -82,7 +95,9 @@ func (s *remoteSandboxController) Start(ctx context.Context, sandboxID string) (
 		Labels:    resp.GetLabels(),
 		Address:   resp.GetAddress(),
 		Version:   resp.GetVersion(),
-		Spec:      resp.GetSpec(),
+		Spec:      resp.GetSpec(), //nolint:staticcheck // deprecated, used by podsandbox/ and by controllers that return no attachments
+
+		Attachments: resp.GetAttachments(),
 	}, nil
 }
 
@@ -186,9 +201,9 @@ func (s *remoteSandboxController) Status(ctx context.Context, sandboxID string, 
 		Pid:       resp.GetPid(),
 		State:     resp.GetState(),
 		Info:      resp.GetInfo(),
-		CreatedAt: resp.GetCreatedAt().AsTime(),
-		ExitedAt:  resp.GetExitedAt().AsTime(),
-		Extra:     resp.GetExtra(),
+		CreatedAt: protobuf.FromTimestampOrZero(resp.GetCreatedAt()),
+		ExitedAt:  protobuf.FromTimestampOrZero(resp.GetExitedAt()),
+		Extra:     resp.GetExtra(), //nolint:staticcheck // deprecated, kept for backward compatibility
 		Address:   resp.GetAddress(),
 		Version:   resp.GetVersion(),
 	}, nil
@@ -215,9 +230,52 @@ func (s *remoteSandboxController) Update(
 		SandboxID: sandboxID,
 		Sandbox:   apiSandbox,
 		Fields:    fields,
+		Sandboxer: s.sandboxerName,
 	})
 	if err != nil {
 		return errgrpc.ToNative(err)
 	}
 	return nil
+}
+
+func (s *remoteSandboxController) Checkpoint(ctx context.Context, sandboxID string, opts sandbox.CheckpointOptions) (sandbox.CheckpointResult, error) {
+	resp, err := s.client.Checkpoint(ctx, &api.ControllerCheckpointRequest{
+		SandboxID:   sandboxID,
+		Path:        opts.Path,
+		Containers:  sandbox.CheckpointContainersToProto(opts.Containers),
+		Annotations: opts.Annotations,
+		Extensions:  sandbox.ExtensionsToProto(opts.Extensions),
+		Sandboxer:   s.sandboxerName,
+	})
+	if err != nil {
+		return sandbox.CheckpointResult{}, errgrpc.ToNative(err)
+	}
+	return sandbox.CheckpointResult{
+		Annotations: resp.GetAnnotations(),
+	}, nil
+}
+
+func (s *remoteSandboxController) Restore(ctx context.Context, sandboxID string, opts sandbox.RestoreOptions) (sandbox.ControllerInstance, error) {
+	resp, err := s.client.Restore(ctx, &api.ControllerRestoreRequest{
+		SandboxID:   sandboxID,
+		Path:        opts.Path,
+		Containers:  sandbox.RestoreContainersToProto(opts.Containers),
+		Annotations: opts.Annotations,
+		Extensions:  sandbox.ExtensionsToProto(opts.Extensions),
+		Sandboxer:   s.sandboxerName,
+	})
+	if err != nil {
+		return sandbox.ControllerInstance{}, errgrpc.ToNative(err)
+	}
+
+	return sandbox.ControllerInstance{
+		SandboxID: sandboxID,
+		Pid:       resp.GetPid(),
+		CreatedAt: resp.GetCreatedAt().AsTime(),
+		Labels:    resp.GetLabels(),
+		Address:   resp.GetAddress(),
+		Version:   resp.GetVersion(),
+
+		Attachments: resp.GetAttachments(),
+	}, nil
 }

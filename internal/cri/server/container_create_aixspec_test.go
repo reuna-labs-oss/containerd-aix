@@ -52,7 +52,7 @@ func aixTestConfigs() (*runtime.ContainerConfig, *runtime.PodSandboxConfig, *ima
 func buildAIXTestSpec(t *testing.T, ctr *runtime.ContainerConfig, sb *runtime.PodSandboxConfig, img *imagespec.ImageConfig, rt config.Runtime) (*runtimespec.Spec, error) {
 	t.Helper()
 	c := newTestCRIService()
-	return c.buildContainerSpec(aixPlatform, "ctr-id", "sandbox-id", 0, "", "app", testImageName, ctr, sb, img, nil, rt, nil)
+	return c.buildContainerSpec(aixPlatform, "ctr-id", "sandbox-id", 0, "", "app", testImageName, ctr, sb, img, nil, rt, nil, nil)
 }
 
 func TestAIXContainerSpecDefaults(t *testing.T) {
