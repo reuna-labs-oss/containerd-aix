@@ -222,42 +222,34 @@ func (s *Service) Start(ctx context.Context, r *shimapi.StartRequest) (*shimapi.
 	}
 	w := t.(*WPAR)
 
-	// Extract the OCI spec (args, env, cwd) from config.json.
-	specArgs, specEnv, specCwd, err := extractStartParams(w.bundlePath)
+	proc, err := readProcess(w.bundlePath)
 	if err != nil {
-		return nil, errgrpc.ToGRPC(fmt.Errorf("extract spec params: %w", err))
+		return nil, errgrpc.ToGRPC(fmt.Errorf("read container process: %w", err))
 	}
 
 	// FIFO paths were stored at Create time from CreateTaskRequest.Stdout/Stderr.
-	if err := w.Start(ctx, specArgs, specEnv, specCwd, w.stdoutFIFO, w.stderrFIFO, s.publisher, s.context); err != nil {
+	if err := w.Start(ctx, proc, w.stdoutFIFO, w.stderrFIFO, s.publisher, s.context); err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
 	return &shimapi.StartResponse{Pid: w.Pid()}, nil
 }
 
-// extractStartParams reads the OCI spec from the bundle and returns the
-// process args, env, and cwd. FIFO paths are not read here — they come
-// from the ttrpc request.
-func extractStartParams(bundlePath string) (args []string, env []string, cwd string, err error) {
-	specPath := bundlePath + "/config.json"
-	data, readErr := os.ReadFile(specPath)
-	if readErr != nil {
-		return nil, nil, "", fmt.Errorf("read config.json: %w", readErr)
+// readProcess returns the process to run from the OCI spec in the bundle.
+func readProcess(bundlePath string) (*specs.Process, error) {
+	data, err := os.ReadFile(bundlePath + "/config.json")
+	if err != nil {
+		return nil, err
 	}
-
-	// Minimal struct to decode the parts of the OCI spec we need.
 	var spec struct {
-		Process struct {
-			Args []string `json:"args"`
-			Env  []string `json:"env"`
-			Cwd  string   `json:"cwd"`
-		} `json:"process"`
+		Process *specs.Process `json:"process"`
 	}
-	if jsonErr := json.Unmarshal(data, &spec); jsonErr != nil {
-		return nil, nil, "", fmt.Errorf("parse config.json: %w", jsonErr)
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return nil, fmt.Errorf("parse config.json: %w", err)
 	}
-
-	return spec.Process.Args, spec.Process.Env, spec.Process.Cwd, nil
+	if spec.Process == nil {
+		return nil, errors.New("config.json has no process")
+	}
+	return spec.Process, nil
 }
 
 // readSpec reads the bundle's whole OCI spec.

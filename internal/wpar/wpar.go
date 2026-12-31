@@ -48,6 +48,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/moby/sys/mountinfo"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -663,7 +664,7 @@ func copyRootfs(ctx context.Context, src, dst string) error {
 
 // Start activates the WPAR via startwpar, then launches the container process
 // via clogin(1) inside the running WPAR.
-func (w *WPAR) Start(ctx context.Context, specArgs []string, specEnv []string, specCwd string, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) error {
+func (w *WPAR) Start(ctx context.Context, proc *specs.Process, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) error {
 	if err := runCmdAt(ctx, "/", "startwpar", w.name); err != nil {
 		return fmt.Errorf("startwpar: %w", err)
 	}
@@ -679,7 +680,7 @@ func (w *WPAR) Start(ctx context.Context, specArgs []string, specEnv []string, s
 	// Run the container process inside the WPAR via clogin(1).
 	// clogin joins its arguments into a single shell command, so every
 	// argument must be shell-quoted.
-	if err := w.runProcess(ctx, specArgs, specEnv, specCwd, stdoutFIFO, stderrFIFO, publisher, pubCtx); err != nil {
+	if err := w.runProcess(ctx, proc, stdoutFIFO, stderrFIFO, publisher, pubCtx); err != nil {
 		return fmt.Errorf("run container process: %w", err)
 	}
 
@@ -702,33 +703,15 @@ func (w *WPAR) Start(ctx context.Context, specArgs []string, specEnv []string, s
 //     /dev/null.
 //   - We wire stdout and stderr to containerd's FIFOs.
 //   - clogin passes the exit code through; for signal death we report 128+sig.
-func (w *WPAR) runProcess(_ context.Context, args []string, env []string, cwd string, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) error {
-	if len(args) == 0 {
+func (w *WPAR) runProcess(_ context.Context, proc *specs.Process, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) error {
+	if proc == nil || len(proc.Args) == 0 {
 		return fmt.Errorf("runProcess: no command specified")
-	}
-
-	// Build: cd '<cwd>' && exec /usr/bin/env -i 'K=V'... 'arg0' 'arg1'...
-	// env -i keeps the shim's own environment out of the container.
-	var shellCmd strings.Builder
-	if cwd != "" {
-		shellCmd.WriteString("cd ")
-		shellCmd.WriteString(shellQuote(cwd))
-		shellCmd.WriteString(" && ")
-	}
-	shellCmd.WriteString("exec /usr/bin/env -i")
-	for _, e := range env {
-		shellCmd.WriteByte(' ')
-		shellCmd.WriteString(shellQuote(e))
-	}
-	for _, a := range args {
-		shellCmd.WriteByte(' ')
-		shellCmd.WriteString(shellQuote(a))
 	}
 
 	// clogin NAME SHELLCMD  (no -R flag)
 	// Do NOT use exec.CommandContext here: ttrpc cancels the Start handler's
 	// context on return, which would immediately SIGKILL the clogin process.
-	cmd := exec.Command("clogin", w.name, shellCmd.String()) //nolint:gosec
+	cmd := exec.Command("clogin", w.name, cloginCommand(proc)) //nolint:gosec
 	cmd.Dir = "/"
 	cmd.Stdin = nil // /dev/null inherited from the process
 
@@ -845,12 +828,6 @@ func (w *WPAR) releaseWaiters() {
 	for _, ch := range waiters {
 		close(ch)
 	}
-}
-
-// shellQuote returns a safely shell-quoted version of s using single quotes.
-func shellQuote(s string) string {
-	// Replace every ' with '\'' to handle single quotes inside the string.
-	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 // Kill sends a signal to the container.
