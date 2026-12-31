@@ -161,7 +161,7 @@ func TestSpecWithTTY(t *testing.T) {
 		if v != "TERM=xterm" {
 			t.Errorf("xterm not set in env for TTY")
 		}
-	} else {
+	} else if runtime.GOOS != "aix" {
 		if len(s.Process.Env) != 0 {
 			t.Fatal("Windows process args should be empty by default")
 		}

@@ -272,6 +272,8 @@ func TestWithDefaultSpec(t *testing.T) {
 		assert.NoError(t, populateDefaultWindowsSpec(ctx, &expected, c.ID))
 	case "darwin":
 		assert.NoError(t, populateDefaultDarwinSpec(&expected))
+	case "aix":
+		assert.NoError(t, populateDefaultAIXSpec(&expected))
 	default:
 		assert.NoError(t, populateDefaultUnixSpec(ctx, &expected, c.ID))
 	}
