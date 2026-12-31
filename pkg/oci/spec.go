@@ -98,6 +98,8 @@ func generateDefaultSpecWithPlatform(ctx context.Context, platform, id string, s
 		err = populateDefaultWindowsSpec(ctx, s, id)
 	case "darwin":
 		err = populateDefaultDarwinSpec(s)
+	case "aix":
+		err = populateDefaultAIXSpec(s)
 	default:
 		err = populateDefaultUnixSpec(ctx, s, id)
 		if err == nil && runtime.GOOS == "windows" {
@@ -224,6 +226,23 @@ func populateDefaultWindowsSpec(ctx context.Context, s *Spec, id string) error {
 			Cwd: `C:\`,
 		},
 		Windows: &specs.Windows{},
+	}
+	return nil
+}
+
+// populateDefaultAIXSpec returns a spec with no Linux section and no default
+// mounts. The Unix default describes Linux isolation (namespaces, capabilities,
+// masked paths, device cgroup rules, proc/sysfs/devpts mounts) that an AIX
+// runtime cannot provide; a runtime that refuses what it cannot enforce would
+// otherwise have to refuse every container.
+func populateDefaultAIXSpec(s *Spec) error {
+	*s = Spec{
+		Version: specs.Version,
+		Root:    &specs.Root{Path: defaultRootfsPath},
+		Process: &specs.Process{
+			Cwd: "/",
+			Env: defaultUnixEnv,
+		},
 	}
 	return nil
 }

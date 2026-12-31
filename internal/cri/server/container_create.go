@@ -564,7 +564,7 @@ func (c *criService) platformSpecOpts(
 	//
 	// TODO(dcantah): I think the seccomp package can be made to compile on
 	// !linux and used here as well.
-	if platform.OS == "linux" {
+	if platform.OS == "linux" || platform.OS == "aix" {
 		// Set container username. This could only be done by containerd, because it needs
 		// access to the container rootfs. Pass user name to containerd, and let it overwrite
 		// the spec for us.
@@ -584,6 +584,14 @@ func (c *criService) platformSpecOpts(
 		if userstr != "" {
 			specOpts = append(specOpts, oci.WithUser(userstr))
 		}
+	}
+
+	if platform.OS == "aix" {
+		groupOpts, err := aixSupplementalGroupOpts(config, imageConfig)
+		if err != nil {
+			return nil, err
+		}
+		specOpts = append(specOpts, groupOpts...)
 	}
 
 	// Now grab the truly platform specific options (seccomp, apparmor etc. for linux
@@ -620,7 +628,8 @@ func (c *criService) buildContainerSpec(
 		// Platform helpers
 		isLinux   = platform.OS == "linux"
 		isWindows = platform.OS == "windows"
-		isDarwin  = platform.OS == "darwin" || platform.OS == "aix"
+		isDarwin  = platform.OS == "darwin"
+		isAIX     = platform.OS == "aix"
 	)
 
 	switch {
@@ -656,6 +665,17 @@ func (c *criService) buildContainerSpec(
 		)
 	case isDarwin:
 		specOpts, err = c.buildDarwinSpec(
+			sandboxID,
+			containerName,
+			imageName,
+			config,
+			sandboxConfig,
+			imageConfig,
+			extraMounts,
+			ociRuntime,
+		)
+	case isAIX:
+		specOpts, err = c.buildAIXSpec(
 			sandboxID,
 			containerName,
 			imageName,

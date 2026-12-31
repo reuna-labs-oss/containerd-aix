@@ -21,9 +21,11 @@ package wpar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	shimapi "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktypes "github.com/containerd/containerd/api/types/task"
@@ -31,6 +33,7 @@ import (
 	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
 	"github.com/containerd/ttrpc"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -42,11 +45,30 @@ import (
 // Verify interface at compile time.
 var _ shimapi.TTRPCTaskService = (*Service)(nil)
 
-// Service implements the containerd task v3 ttrpc API backed by AIX WPARs.
+// task is what the service needs from a container, whichever mode runs it:
+// *WPAR (system WPAR mode) or *hostTask (host mode).
+type task interface {
+	Pid() uint32
+	CurrentState() State
+	ExitStatus() (uint32, time.Time)
+	Kill(ctx context.Context, signal uint32, all bool) error
+	Delete(ctx context.Context) error
+	Wait() <-chan struct{}
+	releaseWaiters()
+	BundlePath() string
+}
+
+var (
+	_ task = (*WPAR)(nil)
+	_ task = (*hostTask)(nil)
+)
+
+// Service implements the containerd task v3 ttrpc API backed by AIX WPARs
+// or, for runtime handlers configured with mode = "host", by host processes.
 type Service struct {
 	mu sync.Mutex
-	// wpars maps task ID → WPAR instance.
-	wpars map[string]*WPAR
+	// tasks maps task ID → task.
+	tasks map[string]task
 
 	publisher shim.Publisher
 	sd        shutdown.Service
@@ -57,7 +79,7 @@ type Service struct {
 // NewService creates a new WPAR task service.
 func NewService(ctx context.Context, publisher shim.Publisher, sd shutdown.Service) (*Service, error) {
 	s := &Service{
-		wpars:     make(map[string]*WPAR),
+		tasks:     make(map[string]task),
 		publisher: publisher,
 		sd:        sd,
 		context:   ctx,
@@ -80,6 +102,43 @@ func (s *Service) RegisterTTRPC(server *ttrpc.Server) error {
 // the WPAR root directory.
 func (s *Service) Create(ctx context.Context, r *shimapi.CreateTaskRequest) (_ *shimapi.CreateTaskResponse, err error) {
 	log.G(ctx).WithField("id", r.ID).WithField("bundle", r.Bundle).Debug("wpar: Create")
+
+	// The mode comes from the runtime handler's configuration, never from
+	// the container's spec or annotations.
+	cfg, err := LoadRuntimeConfig(r.Options)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("%w: %w", errdefs.ErrInvalidArgument, err))
+	}
+
+	// Validate a host-mode spec before touching the filesystem.
+	var plan *HostPlan
+	if cfg.Mode == ModeHost {
+		if r.Terminal {
+			return nil, errgrpc.ToGRPC(fmt.Errorf("%w: terminal: %w", errdefs.ErrInvalidArgument, ErrHostUnsupported))
+		}
+		spec, err := readSpec(r.Bundle)
+		if err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		hostname, err := os.Hostname()
+		if err != nil {
+			return nil, errgrpc.ToGRPC(fmt.Errorf("hostname: %w", err))
+		}
+		if plan, err = PlanHost(spec, cfg, hostname); err != nil {
+			if errors.Is(err, ErrHostUnsupported) {
+				err = fmt.Errorf("%w: %w", errdefs.ErrInvalidArgument, err)
+			}
+			return nil, errgrpc.ToGRPC(err)
+		}
+	} else {
+		spec, err := readSpec(r.Bundle)
+		if err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		if err := CheckPrivilegeRequest(spec, cfg); err != nil {
+			return nil, errgrpc.ToGRPC(fmt.Errorf("%w: %w", errdefs.ErrInvalidArgument, err))
+		}
+	}
 
 	rootdir := bundleRootfs(r.Bundle)
 	if err := os.MkdirAll(rootdir, 0711); err != nil {
@@ -104,33 +163,54 @@ func (s *Service) Create(ctx context.Context, r *shimapi.CreateTaskRequest) (_ *
 		}
 	}
 
-	w := NewWPAR(r.ID, r.Bundle, rootdir)
-	// Store the FIFO paths from the request; they are consumed in Start.
-	// (StartRequest has no Stdout/Stderr fields — only CreateTaskRequest does.)
-	w.stdoutFIFO = r.Stdout
-	w.stderrFIFO = r.Stderr
+	var t task
+	switch cfg.Mode {
+	case ModeHost:
+		h := newHostTask(r.ID, r.Bundle, rootdir, cfg, plan)
+		h.stdoutFIFO = r.Stdout
+		h.stderrFIFO = r.Stderr
+		if err := h.Create(ctx); err != nil {
+			_ = mount.UnmountRecursive(rootdir, 0)
+			return nil, errgrpc.ToGRPC(err)
+		}
+		t = h
+	default:
+		w := NewWPAR(r.ID, r.Bundle, rootdir)
+		// Store the FIFO paths from the request; they are consumed in Start.
+		// (StartRequest has no Stdout/Stderr fields — only CreateTaskRequest does.)
+		w.stdoutFIFO = r.Stdout
+		w.stderrFIFO = r.Stderr
 
-	if err := w.Create(ctx); err != nil {
-		// Best-effort unmount on failure.
-		_ = mount.UnmountRecursive(rootdir, 0)
-		return nil, errgrpc.ToGRPC(err)
+		if err := w.Create(ctx); err != nil {
+			// Best-effort unmount on failure.
+			_ = mount.UnmountRecursive(rootdir, 0)
+			return nil, errgrpc.ToGRPC(err)
+		}
+		t = w
 	}
 
 	s.mu.Lock()
-	s.wpars[r.ID] = w
+	s.tasks[r.ID] = t
 	s.mu.Unlock()
 
-	return &shimapi.CreateTaskResponse{Pid: w.Pid()}, nil
+	return &shimapi.CreateTaskResponse{Pid: t.Pid()}, nil
 }
 
 // Start activates a previously created WPAR and runs the container process.
 func (s *Service) Start(ctx context.Context, r *shimapi.StartRequest) (*shimapi.StartResponse, error) {
 	log.G(ctx).WithField("id", r.ID).Debug("wpar: Start")
 
-	w, err := s.get(r.ID)
+	t, err := s.get(r.ID)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
+	if h, ok := t.(*hostTask); ok {
+		if err := h.Start(ctx, s.publisher, s.context); err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		return &shimapi.StartResponse{Pid: h.Pid()}, nil
+	}
+	w := t.(*WPAR)
 
 	// Extract the OCI spec (args, env, cwd) from config.json.
 	specArgs, specEnv, specCwd, err := extractStartParams(w.bundlePath)
@@ -170,6 +250,19 @@ func extractStartParams(bundlePath string) (args []string, env []string, cwd str
 	return spec.Process.Args, spec.Process.Env, spec.Process.Cwd, nil
 }
 
+// readSpec reads the bundle's whole OCI spec.
+func readSpec(bundlePath string) (*specs.Spec, error) {
+	data, err := os.ReadFile(bundlePath + "/config.json")
+	if err != nil {
+		return nil, fmt.Errorf("read config.json: %w", err)
+	}
+	var spec specs.Spec
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return nil, fmt.Errorf("parse config.json: %w", err)
+	}
+	return &spec, nil
+}
+
 // Delete stops and destroys a WPAR and unmounts the bundle rootfs.
 func (s *Service) Delete(ctx context.Context, r *shimapi.DeleteRequest) (*shimapi.DeleteResponse, error) {
 	log.G(ctx).WithField("id", r.ID).Debug("wpar: Delete")
@@ -186,13 +279,13 @@ func (s *Service) Delete(ctx context.Context, r *shimapi.DeleteRequest) (*shimap
 	}
 
 	// Unmount the bundle rootfs now that the WPAR has been removed.
-	rootdir := bundleRootfs(w.bundlePath)
+	rootdir := bundleRootfs(w.BundlePath())
 	if err := mount.UnmountRecursive(rootdir, 0); err != nil {
 		log.G(ctx).WithError(err).Warn("wpar: failed to unmount rootfs on delete")
 	}
 
 	s.mu.Lock()
-	delete(s.wpars, r.ID)
+	delete(s.tasks, r.ID)
 	// Release any goroutines blocked in Wait so they don't leak.
 	w.releaseWaiters()
 	s.mu.Unlock()
@@ -218,7 +311,7 @@ func (s *Service) State(ctx context.Context, r *shimapi.StateRequest) (*shimapi.
 
 	resp := &shimapi.StateResponse{
 		ID:         r.ID,
-		Bundle:     w.bundlePath,
+		Bundle:     w.BundlePath(),
 		Pid:        w.Pid(),
 		ExitStatus: exitCode,
 	}
@@ -294,7 +387,7 @@ func (s *Service) Connect(ctx context.Context, r *shimapi.ConnectRequest) (*shim
 func (s *Service) Shutdown(ctx context.Context, r *shimapi.ShutdownRequest) (*emptypb.Empty, error) {
 	log.G(ctx).Debug("wpar: Shutdown")
 	s.mu.Lock()
-	remaining := len(s.wpars)
+	remaining := len(s.tasks)
 	s.mu.Unlock()
 	if remaining == 0 {
 		s.sd.Shutdown()
@@ -362,9 +455,9 @@ func (s *Service) Update(ctx context.Context, r *shimapi.UpdateTaskRequest) (*em
 
 // ---- helpers ----------------------------------------------------------------
 
-func (s *Service) get(id string) (*WPAR, error) {
+func (s *Service) get(id string) (task, error) {
 	s.mu.Lock()
-	w, ok := s.wpars[id]
+	w, ok := s.tasks[id]
 	s.mu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("task %q: %w", id, errdefs.ErrNotFound)

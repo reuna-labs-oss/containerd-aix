@@ -106,6 +106,8 @@ func NewContainer(ctx context.Context, client *containerd.Client, cmd *cli.Comma
 		plat := platforms.DefaultSpec()
 		switch plat.OS {
 		case "linux":
+		case "aix":
+			// AIX has its own spec generator (no Linux section).
 		case "freebsd":
 			// TODO: freebsd support is under development, allow platform to remain unchanged.
 			// A freebsd spec generator must be implemented to make use of it, until then,
@@ -138,7 +140,12 @@ func NewContainer(ctx context.Context, client *containerd.Client, cmd *cli.Comma
 			// for container's id is Args[1]
 			args = cmd.Args().Slice()[2:]
 		)
-		opts = append(opts, oci.WithDefaultSpecForPlatform(platform), oci.WithDefaultUnixDevices)
+		opts = append(opts, oci.WithDefaultSpecForPlatform(platform))
+		if p, err := platforms.Parse(platform); err != nil || p.OS != "aix" {
+			// AIX runtimes have no device cgroup; the default device list
+			// would add a Linux section they cannot enforce.
+			opts = append(opts, oci.WithDefaultUnixDevices)
+		}
 		if ef := cmd.String("env-file"); ef != "" {
 			opts = append(opts, oci.WithEnvFile(ef))
 		}

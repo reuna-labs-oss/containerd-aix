@@ -1070,3 +1070,6 @@ func lswparState(name string) (State, error) {
 	}
 	return StateUnknown, fmt.Errorf("wpar %q not found in lswpar output", name)
 }
+
+// BundlePath returns the task's OCI bundle directory.
+func (w *WPAR) BundlePath() string { return w.bundlePath }

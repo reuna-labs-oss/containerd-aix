@@ -118,6 +118,33 @@ func TestGenerateSpecWithPlatform(t *testing.T) {
 	}
 }
 
+func TestGenerateSpecWithPlatformAIX(t *testing.T) {
+	t.Parallel()
+
+	ctx := namespaces.WithNamespace(context.Background(), "testing")
+	s, err := GenerateSpecWithPlatform(ctx, nil, "aix/ppc64", &containers.Container{ID: t.Name()})
+	if err != nil {
+		t.Fatalf("failed to generate spec: %v", err)
+	}
+	if s.Root == nil || s.Root.Path != defaultRootfsPath {
+		t.Fatalf("expected Root.Path %q, got %+v", defaultRootfsPath, s.Root)
+	}
+	if s.Process == nil || s.Process.Cwd != "/" {
+		t.Fatalf("expected Process with Cwd \"/\", got %+v", s.Process)
+	}
+	// An AIX runtime cannot provide Linux isolation, so the default must not
+	// ask for any: no Linux section, no capabilities, no default mounts.
+	if s.Linux != nil {
+		t.Fatalf("expected nil Linux section, got %+v", s.Linux)
+	}
+	if s.Process.Capabilities != nil {
+		t.Fatalf("expected nil capabilities, got %+v", s.Process.Capabilities)
+	}
+	if len(s.Mounts) != 0 {
+		t.Fatalf("expected no default mounts, got %d", len(s.Mounts))
+	}
+}
+
 func TestSpecWithTTY(t *testing.T) {
 	t.Parallel()
 
