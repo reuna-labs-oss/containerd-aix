@@ -54,7 +54,7 @@ func (m *Mount) mount(target string) error {
 
 	const retriesOnECHILD = 10
 	for range retriesOnECHILD {
-		cmd := exec.Command("mount", args...)
+		cmd := localeC(exec.Command("mount", args...))
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			return nil
@@ -71,6 +71,15 @@ func (m *Mount) mount(target string) error {
 	return fmt.Errorf("mount [%v] failed with ECHILD (retried %d times)", args, retriesOnECHILD)
 }
 
+// localeC makes cmd print its messages in the form we look for. They depend on
+// the locale: with LANG=en_US, the default on AIX, umount(8) says "0506-347
+// Cannot find anything to unmount." instead of "Could not find anything to
+// unmount".
+func localeC(cmd *exec.Cmd) *exec.Cmd {
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	return cmd
+}
+
 // unmount unmounts a namefs mount point by running umount(8).
 //
 // umount(2) on AIX requires a block device and fails with ENOTBLK on namefs
@@ -78,7 +87,7 @@ func (m *Mount) mount(target string) error {
 // semantics: EINVAL when nothing is mounted there, retry on EBUSY.
 func unmount(target string, _ int) error {
 	for range 50 {
-		out, err := exec.Command("umount", target).CombinedOutput()
+		out, err := localeC(exec.Command("umount", target)).CombinedOutput()
 		if err == nil {
 			return nil
 		}
@@ -97,11 +106,13 @@ func unmount(target string, _ int) error {
 }
 
 // isUmountNotMounted returns true when umount(8) reports that the path is not
-// a mount point. AIX 7.3 uses two different messages depending on context:
+// a mount point:
 //   - "0506-349 <path> is not a mount point." (historical)
-//   - "Could not find anything to unmount" (AIX 7.3 on a non-mounted path)
+//   - "Could not find anything to unmount" (AIX 7.2 and 7.3, C locale)
+//   - "0506-347 Cannot find anything to unmount." (AIX 7.2, en_US locale)
 func isUmountNotMounted(output string) bool {
 	return strings.Contains(output, "0506-349") ||
+		strings.Contains(output, "0506-347") ||
 		strings.Contains(output, "not a mount") ||
 		strings.Contains(output, "Could not find anything to unmount") ||
 		strings.Contains(output, "EINVAL")
