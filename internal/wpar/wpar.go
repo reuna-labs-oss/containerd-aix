@@ -34,6 +34,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -112,6 +113,14 @@ type WPAR struct {
 	state    State
 	exitCode uint32
 	exitedAt time.Time
+
+	// signalSent is the last signal Kill delivered to the container. clogin
+	// does not report which signal ended the process; see signalledExitCode.
+	signalSent uint32
+
+	// teardownDone is closed when the background teardown that Delete starts
+	// has finished. The service keeps the shim alive until then.
+	teardownDone chan struct{}
 
 	waiters []chan struct{} // closed when the WPAR transitions to StateDown
 
@@ -601,6 +610,11 @@ func modifyFilesystemsAtomic(fn func([]byte) ([]byte, error)) error {
 	if err := os.WriteFile(tmp, newData, mode); err != nil {
 		return fmt.Errorf("write %s: %w", tmp, err)
 	}
+	// WriteFile's mode is subject to the umask, which would drop group write.
+	if err := os.Chmod(tmp, mode); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod %s: %w", tmp, err)
+	}
 	if err := os.Rename(tmp, etcFilesystems); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename %s -> %s: %w", tmp, etcFilesystems, err)
@@ -624,6 +638,9 @@ func (w *WPAR) createSlow(ctx context.Context) error {
 	}
 
 	if err := copyRootfs(ctx, w.rootdir, baseDir); err != nil {
+		if rmErr := runCmdDetached(ctx, "rmwpar", "-F", w.name); rmErr != nil {
+			log.G(ctx).WithError(rmErr).Warn("wpar: failed to remove WPAR after failed create")
+		}
 		return fmt.Errorf("copy rootfs to wpar base: %w", err)
 	}
 
@@ -662,20 +679,15 @@ func (w *WPAR) Start(ctx context.Context, specArgs []string, specEnv []string, s
 	// Run the container process inside the WPAR via clogin(1).
 	// clogin joins its arguments into a single shell command, so every
 	// argument must be shell-quoted.
-	pid, err := w.runProcess(ctx, specArgs, specEnv, specCwd, stdoutFIFO, stderrFIFO, publisher, pubCtx)
-	if err != nil {
+	if err := w.runProcess(ctx, specArgs, specEnv, specCwd, stdoutFIFO, stderrFIFO, publisher, pubCtx); err != nil {
 		return fmt.Errorf("run container process: %w", err)
 	}
-
-	w.mu.Lock()
-	w.pid = pid
-	w.mu.Unlock()
 
 	return w.saveState()
 }
 
 // runProcess launches the container command inside the WPAR via clogin(1).
-// It returns the PID of the clogin process (used as the task PID).
+// It records the PID of the clogin process, which is used as the task PID.
 //
 // clogin quirks (from the test report):
 //   - "clogin NAME CMD" — NOT "clogin -R NAME CMD" (-R is for WPAR name, but
@@ -690,9 +702,9 @@ func (w *WPAR) Start(ctx context.Context, specArgs []string, specEnv []string, s
 //     /dev/null.
 //   - We wire stdout and stderr to containerd's FIFOs.
 //   - clogin passes the exit code through; for signal death we report 128+sig.
-func (w *WPAR) runProcess(_ context.Context, args []string, env []string, cwd string, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) (uint32, error) {
+func (w *WPAR) runProcess(_ context.Context, args []string, env []string, cwd string, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) error {
 	if len(args) == 0 {
-		return 0, fmt.Errorf("runProcess: no command specified")
+		return fmt.Errorf("runProcess: no command specified")
 	}
 
 	// Build: cd '<cwd>' && exec /usr/bin/env -i 'K=V'... 'arg0' 'arg1'...
@@ -724,7 +736,7 @@ func (w *WPAR) runProcess(_ context.Context, args []string, env []string, cwd st
 	if stdoutFIFO != "" {
 		f, err := os.OpenFile(stdoutFIFO, os.O_WRONLY, 0)
 		if err != nil {
-			return 0, fmt.Errorf("open stdout fifo %s: %w", stdoutFIFO, err)
+			return fmt.Errorf("open stdout fifo %s: %w", stdoutFIFO, err)
 		}
 		cmd.Stdout = f
 		defer f.Close()
@@ -732,23 +744,28 @@ func (w *WPAR) runProcess(_ context.Context, args []string, env []string, cwd st
 	if stderrFIFO != "" {
 		f, err := os.OpenFile(stderrFIFO, os.O_WRONLY, 0)
 		if err != nil {
-			return 0, fmt.Errorf("open stderr fifo %s: %w", stderrFIFO, err)
+			return fmt.Errorf("open stderr fifo %s: %w", stderrFIFO, err)
 		}
 		cmd.Stderr = f
 		defer f.Close()
 	}
 
 	if err := cmd.Start(); err != nil {
-		return 0, fmt.Errorf("clogin: %w", err)
+		return fmt.Errorf("clogin: %w", err)
 	}
 
 	pid := uint32(cmd.Process.Pid)
+	// Set before waiting: a short-lived container may exit, and publish its
+	// TaskExit with this PID, before Start gets to record it.
+	w.mu.Lock()
+	w.pid = pid
+	w.mu.Unlock()
 
 	// Wait for clogin in the background; close the WPAR waiters when done
 	// and publish the TaskExit event so ctr/CRI learns the container exited.
 	go w.waitForProcess(cmd, publisher, pubCtx)
 
-	return pid, nil
+	return nil
 }
 
 // waitForProcess waits for the clogin process to exit, records the exit code,
@@ -767,11 +784,16 @@ func (w *WPAR) waitForProcess(cmd *exec.Cmd, publisher shim.Publisher, pubCtx co
 			} else {
 				exitCode = uint32(exitErr.ExitCode())
 			}
+		} else {
+			// The exit status is unknown. Never report that as success.
+			log.G(pubCtx).WithError(err).WithField("id", w.id).Error("wpar: failed to wait for clogin")
+			exitCode = exitUnknown
 		}
 	}
 
 	now := time.Now()
 	w.mu.Lock()
+	exitCode = signalledExitCode(exitCode, w.signalSent)
 	w.state = StateDown
 	w.exitCode = exitCode
 	if w.exitedAt.IsZero() {
@@ -831,17 +853,18 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
-// Kill sends a signal to the WPAR.
+// Kill sends a signal to the container.
 //
-// SIGKILL → stopwpar -F (immediate force-stop; equivalent to sending SIGKILL
-// to every process in the partition).
-// SIGTERM → stopwpar (graceful stop; sends SIGTERM to the WPAR's init process
-// and waits up to 90 s by default).
-// Other signals are delivered to the clogin process directly. This works for
-// signals that the container's process traps (e.g. SIGHUP, SIGUSR1/2), because
-// clogin is the direct parent and is in the global root. For SIGINT this
-// kills the clogin process rather than routing INT into the WPAR; a
-// full fix requires finding the container's PID under clogin.
+// SIGKILL force-stops the whole partition with stopwpar -F. Every other signal,
+// SIGTERM included, goes to the container's main process, as it would to a
+// container's PID 1 on Linux: the process can handle it, choose its own exit
+// code, and Kill returns at once, so that the caller's grace period and its
+// escalation to SIGKILL work.
+//
+// The process is looked up below clogin, whose own PID is the task PID. A
+// signal sent to clogin itself would kill clogin and leave the container
+// running. If the process cannot be identified, SIGTERM falls back to a
+// graceful stopwpar and other signals fail.
 //
 // cmdMu serialises WPAR management commands so that a concurrent Delete cannot
 // start rmwpar -F while stopwpar is still running (which causes "wparlockctl
@@ -849,51 +872,68 @@ func shellQuote(s string) string {
 // ensuring containerd cannot call Delete until stopwpar has returned.
 func (w *WPAR) Kill(ctx context.Context, signal uint32, all bool) error {
 	w.mu.Lock()
-	state := w.state
-	name := w.name
+	state, name, cloginPid := w.state, w.name, int(w.pid)
 	w.mu.Unlock()
 
 	if state != StateActive {
 		return errdefs.ErrNotFound
 	}
 
-	const sigkill = 9
-	const sigterm = 15
-
-	switch signal {
-	case sigkill:
-		// Force-stop: stopwpar -F does an immediate SIGKILL to all processes.
-		w.cmdMu.Lock()
-		err := runCmdAt(ctx, "/", "stopwpar", "-F", name)
-		w.cmdMu.Unlock()
-		if err != nil {
-			return fmt.Errorf("stopwpar -F: %w", err)
-		}
-		return nil
-	case sigterm:
-		// Graceful stop.
-		w.cmdMu.Lock()
-		err := runCmdAt(ctx, "/", "stopwpar", name)
-		w.cmdMu.Unlock()
-		if err != nil {
-			return fmt.Errorf("stopwpar: %w", err)
-		}
-		return nil
-	default:
-		// Forward other signals to the clogin/init process directly.
-		w.mu.Lock()
-		pid := w.pid
-		w.mu.Unlock()
-		if pid == 0 {
-			return fmt.Errorf("no known PID for WPAR %s", name)
-		}
-		p, err := os.FindProcess(int(pid))
-		if err != nil {
-			return err
-		}
-		// syscall.Signal is an int on AIX.
-		return p.Signal(syscallSignal(signal))
+	if signal == sigKILL {
+		return w.stopWPAR(ctx, signal, "-F", name)
 	}
+
+	pid, err := findContainerProcess(ctx, cloginPid)
+	if err != nil {
+		if signal != sigTERM {
+			return fmt.Errorf("signal %d for WPAR %s: %w", signal, name, err)
+		}
+		log.G(ctx).WithError(err).Warn("wpar: container process not found; stopping the whole WPAR")
+		return w.stopWPAR(ctx, signal, name)
+	}
+	prev := w.recordSignal(signal)
+	if err := unix.Kill(pid, unix.Signal(signal)); err != nil {
+		w.recordSignal(prev)
+		if errors.Is(err, unix.ESRCH) {
+			return errdefs.ErrNotFound
+		}
+		return fmt.Errorf("signal %d for pid %d: %w", signal, pid, err)
+	}
+	return nil
+}
+
+// recordSignal stores the signal about to be sent and returns the previous one.
+func (w *WPAR) recordSignal(signal uint32) uint32 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	prev := w.signalSent
+	w.signalSent = signal
+	return prev
+}
+
+// stopWPAR runs stopwpar under cmdMu. It is not tied to the request's context:
+// killing stopwpar halfway leaves the WPAR in a transitional state.
+func (w *WPAR) stopWPAR(ctx context.Context, signal uint32, args ...string) error {
+	w.cmdMu.Lock()
+	defer w.cmdMu.Unlock()
+	w.recordSignal(signal)
+	return runCmdDetached(ctx, "stopwpar", args...)
+}
+
+// findContainerProcess returns the global PID of the container's main process.
+func findContainerProcess(ctx context.Context, cloginPid int) (int, error) {
+	if cloginPid == 0 {
+		return 0, errors.New("container has no process")
+	}
+	out, err := exec.CommandContext(ctx, "/usr/bin/ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm=").Output()
+	if err != nil {
+		return 0, fmt.Errorf("ps: %w", err)
+	}
+	pid, ok := containerProcess(parsePS(string(out)), cloginPid)
+	if !ok {
+		return 0, fmt.Errorf("no container process found below clogin (pid %d)", cloginPid)
+	}
+	return pid, nil
 }
 
 // Stop issues stopwpar. We do NOT call this before rmwpar — rmwpar -F does its
@@ -923,9 +963,10 @@ func (w *WPAR) Stop(ctx context.Context) error {
 func (w *WPAR) Delete(ctx context.Context) error {
 	w.mu.Lock()
 	name := w.name
-	baseDir := "/wpars/" + w.name
 	wpoolDir := w.wpool
 	statFile := statePath(w.bundlePath)
+	done := make(chan struct{})
+	w.teardownDone = done
 	w.mu.Unlock()
 
 	// Remove the state file immediately so the shim does not try to reload a
@@ -938,42 +979,49 @@ func (w *WPAR) Delete(ctx context.Context) error {
 	// Run rmwpar -F in the background.  We hold cmdMu for the duration so
 	// Kill (stopwpar) cannot run concurrently.
 	go func() {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
+		defer close(done)
+		bgCtx := context.WithoutCancel(ctx)
 
 		w.cmdMu.Lock()
-		err := runCmdAt(bgCtx, "/", "rmwpar", "-F", name)
+		err := runCmdDetached(bgCtx, "rmwpar", "-F", name)
 		w.cmdMu.Unlock()
 		if err != nil {
 			log.G(bgCtx).WithError(err).Warn("wpar: rmwpar -F failed; WPAR may already be gone")
 		}
-
-		// Only remove directories once lswpar confirms the WPAR is gone.
-		// An lswpar error (not found) is the success case.  Any listed state
-		// (A, B, T, D …) means the WPAR still exists and still owns the tree.
-		if _, err := lswparState(name); err == nil {
-			log.G(bgCtx).Warn("wpar: WPAR still registered after rmwpar -F; skipping directory removal")
-			return
-		}
-
-		// Confirm nothing is still mounted under baseDir before removing it.
-		if hasMounts, merr := pathHasMounts(baseDir); merr != nil || hasMounts {
-			if merr != nil {
-				log.G(bgCtx).WithError(merr).Warn("wpar: mountinfo check failed; skipping base dir removal")
-			} else {
-				log.G(bgCtx).Warn("wpar: mounts still present under base dir; skipping removal")
-			}
-		} else {
-			_ = os.RemoveAll(baseDir)
-		}
-
-		// Remove the wpool copy (fast-clone path only).
-		if wpoolDir != "" {
-			_ = os.RemoveAll(wpoolDir)
-		}
+		removeWPARDirs(bgCtx, name, wpoolDir)
 	}()
 
 	return nil
+}
+
+// removeWPARDirs removes what rmwpar leaves behind: the base directory and, on
+// the fast path, the /wpool copy (wpoolDir may be empty).
+//
+// It does so only once lswpar confirms the WPAR is gone.  An lswpar error (not
+// found) is the success case; any listed state (A, B, T, D …) means the WPAR
+// still owns the tree.  Nothing is removed while a file system is still mounted
+// below the base directory: the removal would descend into it.
+func removeWPARDirs(ctx context.Context, name, wpoolDir string) {
+	baseDir := "/wpars/" + name
+	if _, err := lswparState(name); err == nil {
+		log.G(ctx).Warn("wpar: WPAR still registered after rmwpar -F; skipping directory removal")
+		return
+	}
+	if hasMounts, err := pathHasMounts(baseDir); err != nil {
+		log.G(ctx).WithError(err).Warn("wpar: mountinfo check failed; skipping directory removal")
+		return
+	} else if hasMounts {
+		log.G(ctx).Warn("wpar: mounts still present under base dir; skipping directory removal")
+		return
+	}
+	for _, dir := range []string{baseDir, wpoolDir} {
+		if dir == "" {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			log.G(ctx).WithError(err).Warnf("wpar: failed to remove %s", dir)
+		}
+	}
 }
 
 // pathHasMounts reports whether any mount point in the system mount table is

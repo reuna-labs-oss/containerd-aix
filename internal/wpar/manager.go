@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
@@ -131,11 +132,16 @@ func (m *Manager) Start(ctx context.Context, params *bootapi.BootstrapParams) (*
 	// binary detects that it was started without "start"/"delete" and enters
 	// server mode, reading the ttrpc socket from ExtraFiles[0] (fd 3).
 	id := params.GetInstanceID()
-	cmd := exec.Command(shimBin,
+	args := []string{
 		"-namespace", ns,
 		"-id", id,
 		"-address", params.GetContainerdGrpcAddress(),
-	)
+	}
+	// More verbose than INFO: containerd itself logs at debug or trace level.
+	if params.GetLogLevel() < bootapi.LogLevel_LOG_LEVEL_INFO {
+		args = append(args, "-debug")
+	}
+	cmd := exec.Command(shimBin, args...)
 	// The shim server must start in the bundle directory. pkg/shim opens the
 	// "log" FIFO relative to its working directory (shim.go: fifo.OpenFifo
 	// opens "log" without an absolute path). containerd sets cwd to the bundle
@@ -153,8 +159,9 @@ func (m *Manager) Start(ctx context.Context, params *bootapi.BootstrapParams) (*
 	// "start" binary prints on stdout+stderr as the bootstrap result
 	// (core/runtime/v2/binary.go CombinedOutput), so any shim server output
 	// before it detaches would corrupt the address string containerd tries to
-	// dial. Redirect to a log file instead.
-	shimLogPath := socketDir + "/" + id + "-shim.log"
+	// dial. Redirect to a log file instead, in the bundle so that it is removed
+	// with it.
+	shimLogPath := filepath.Join(cwd, "shim-stderr.log")
 	shimLog, err := os.OpenFile(shimLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		// Fall back to /dev/null rather than inheriting start-process stderr.
@@ -211,6 +218,7 @@ func (m *Manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) 
 	if err := runCmdDetached(ctx, "rmwpar", "-F", name); err != nil {
 		log.G(ctx).WithError(err).Warn("wpar: rmwpar during Stop; WPAR may already be gone")
 	}
+	removeWPARDirs(ctx, name, wpoolBase+"/"+name)
 
 	return shim.StopStatus{ExitedAt: time.Now()}, nil
 }

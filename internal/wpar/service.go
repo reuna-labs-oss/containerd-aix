@@ -69,6 +69,9 @@ type Service struct {
 	mu sync.Mutex
 	// tasks maps task ID → task.
 	tasks map[string]task
+	// teardowns maps the ID of a deleted task to a channel that is closed when
+	// its WPAR has been removed, which outlives the Delete call.
+	teardowns map[string]<-chan struct{}
 
 	publisher shim.Publisher
 	sd        shutdown.Service
@@ -80,6 +83,7 @@ type Service struct {
 func NewService(ctx context.Context, publisher shim.Publisher, sd shutdown.Service) (*Service, error) {
 	s := &Service{
 		tasks:     make(map[string]task),
+		teardowns: make(map[string]<-chan struct{}),
 		publisher: publisher,
 		sd:        sd,
 		context:   ctx,
@@ -138,6 +142,12 @@ func (s *Service) Create(ctx context.Context, r *shimapi.CreateTaskRequest) (_ *
 		if err := CheckPrivilegeRequest(spec, cfg); err != nil {
 			return nil, errgrpc.ToGRPC(fmt.Errorf("%w: %w", errdefs.ErrInvalidArgument, err))
 		}
+	}
+
+	// A task that reuses the ID gets the same WPAR name: let the removal of the
+	// old WPAR finish first.
+	if err := s.waitTeardown(ctx, r.ID); err != nil {
+		return nil, errgrpc.ToGRPC(err)
 	}
 
 	rootdir := bundleRootfs(r.Bundle)
@@ -286,6 +296,9 @@ func (s *Service) Delete(ctx context.Context, r *shimapi.DeleteRequest) (*shimap
 
 	s.mu.Lock()
 	delete(s.tasks, r.ID)
+	if wp, ok := w.(*WPAR); ok {
+		s.teardowns[r.ID] = wp.teardownDone
+	}
 	// Release any goroutines blocked in Wait so they don't leak.
 	w.releaseWaiters()
 	s.mu.Unlock()
@@ -384,15 +397,54 @@ func (s *Service) Connect(ctx context.Context, r *shimapi.ConnectRequest) (*shim
 // Shutdown stops the shim process.  It is a no-op while any tasks remain
 // (matches the runc shim behaviour — the shim must not exit while a pod's
 // sandbox and containers share the same process).
+//
+// containerd calls it right after Delete, when the WPAR is still being removed.
+// Exiting then would abandon the removal halfway and leak its directories, so
+// the call returns at once but the process exits only when all is removed.
 func (s *Service) Shutdown(ctx context.Context, r *shimapi.ShutdownRequest) (*emptypb.Empty, error) {
 	log.G(ctx).Debug("wpar: Shutdown")
 	s.mu.Lock()
 	remaining := len(s.tasks)
-	s.mu.Unlock()
-	if remaining == 0 {
-		s.sd.Shutdown()
+	var pending []<-chan struct{}
+	for _, done := range s.teardowns {
+		pending = append(pending, done)
 	}
+	s.mu.Unlock()
+	if remaining > 0 {
+		return &emptypb.Empty{}, nil
+	}
+	go func() {
+		for _, done := range pending {
+			<-done
+		}
+		// A task created in the meantime will bring its own Shutdown.
+		s.mu.Lock()
+		remaining := len(s.tasks)
+		s.mu.Unlock()
+		if remaining == 0 {
+			s.sd.Shutdown()
+		}
+	}()
 	return &emptypb.Empty{}, nil
+}
+
+// waitTeardown waits until the WPAR of a deleted task with this ID is removed.
+func (s *Service) waitTeardown(ctx context.Context, id string) error {
+	s.mu.Lock()
+	done, ok := s.teardowns[id]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return fmt.Errorf("previous WPAR of task %q is still being removed: %w", id, ctx.Err())
+	}
+	s.mu.Lock()
+	delete(s.teardowns, id)
+	s.mu.Unlock()
+	return nil
 }
 
 // Pids returns the list of PIDs inside the WPAR.

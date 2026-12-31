@@ -28,7 +28,7 @@ import (
 // to the symlink's target, not to the symlink itself.  This means a layer that
 // carries a symlink pointing outside the extraction root, followed by a hard
 // link to that symlink, would create a hard link to an external file — allowing
-// later layer entries to modify it.  See bob-security-note-2026-10-29.md.
+// later layer entries to modify it.
 //
 // We work around this by lstat-ing the source.  If it is a symlink, we
 // recreate it with Readlink + Symlink rather than hard-linking it, which
