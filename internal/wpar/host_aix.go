@@ -250,6 +250,9 @@ func (t *hostTask) prepareBase(ctx context.Context) error {
 		t.base = t.rootdir
 		return nil
 	}
+	if err := ensureWpool(ctx); err != nil {
+		return err
+	}
 	dir := filepath.Join(wpoolBase, "h"+wparName(t.id))
 	// Record it first, like the mounts: the copy takes seconds.
 	t.mu.Lock()
@@ -600,6 +603,9 @@ func (t *hostTask) teardown(ctx context.Context) error {
 	}
 
 	_ = os.Remove(t.root)
+	if t.wpool != "" {
+		firstErr = ensureWpool(ctx)
+	}
 	for _, dir := range []string{t.devDir, t.wpool} {
 		if dir == "" {
 			continue

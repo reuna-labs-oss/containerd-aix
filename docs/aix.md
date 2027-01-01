@@ -120,11 +120,14 @@ shim copies that instead:
 # contrib/aix/build-wpar-template.sh -p rootvg:4G
 ```
 
-`-p` gives the copies in `/wpool` a file system of their own, without a log, which
-makes them much faster. The shim refuses a template from another level of AIX, so
-build it again after an update. Without a template the shim uses `mkwpar`. For
-Kubernetes that is too slow: the kubelet gives up after two minutes
-(`runtimeRequestTimeout`).
+`-p` creates the file system `/wpool` for the copies. It has no log, which makes
+copying much faster. After a crash of the node AIX does not mount it, and the shim
+repairs it when it is needed next. Each container takes the size of the template
+there, about 40 MB, and what it writes.
+
+The shim refuses a template from another level of AIX, so build it again after an
+update. Without a template the shim uses `mkwpar`. For Kubernetes that is too slow:
+the kubelet gives up after two minutes (`runtimeRequestTimeout`).
 
 The shim adds the file systems of a WPAR to `/etc/filesystems` and removes them
 with it. AIX has no lock for that file, so do not edit it by hand while containers

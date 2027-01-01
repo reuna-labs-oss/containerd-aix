@@ -25,7 +25,9 @@
 # -p also makes /wpool, where the copies are kept, a JFS2 file system of its own
 # in volume group VG (SIZE as for crfs, 4G by default), mounted without a log.
 # Copying is many times faster there, and nothing in it is worth a log: after a
-# crash of the host its contents are leftovers. Without -p, /wpool is a directory.
+# crash of the host its contents are leftovers, and the shim repairs it then.
+# -p can only be left out if /wpool is a file system already: every container has
+# a copy of the template there, which would soon fill the root file system.
 
 set -e
 TEMPLATE=/wpars/.template
@@ -44,7 +46,12 @@ if lswpar "$NAME" >/dev/null 2>&1; then
 	exit 1
 fi
 
-if [ -n "$pool" ]; then
+if [ -z "$pool" ]; then
+	lsfs /wpool >/dev/null 2>&1 || {
+		echo "$0: /wpool is not a file system; use -p VG[:SIZE] to create it" >&2
+		exit 1
+	}
+else
 	vg=${pool%%:*} size=4G
 	case $pool in *:*) size=${pool#*:} ;; esac
 	if lsfs /wpool >/dev/null 2>&1; then
@@ -52,8 +59,11 @@ if [ -n "$pool" ]; then
 	else
 		[ -z "$(ls -A /wpool 2>/dev/null)" ] || { echo "$0: /wpool is not empty" >&2; exit 1; }
 		crfs -v jfs2 -g "$vg" -m /wpool -A yes -a size="$size" -a options=rw,log=NULL
-		mount /wpool
 	fi
+fi
+if ! mount | awk '$2 == "/wpool" { found = 1 } END { exit !found }'; then
+	# Without a log, it needs a repair after a crash.
+	mount /wpool 2>/dev/null || { fsck -y /wpool; mount /wpool; }
 fi
 mkdir -p /wpool /wpars
 chmod 700 /wpool /wpars

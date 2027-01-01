@@ -237,9 +237,44 @@ const (
 	wparTemplateLevel = wparTemplateDir + ".level"
 )
 
-// wpoolBase holds the copies of the template. The script above can make it a
-// file system without a log, where copying is faster; nothing depends on that.
+// wpoolBase holds the copies of the template. The script above makes it a file
+// system without a log, where copying is faster.
 const wpoolBase = "/wpool"
+
+var wpoolMu sync.Mutex
+
+// ensureWpool mounts the file system for wpoolBase if there is one that is not
+// mounted. Without a log it needs a repair after a crash of the host, so AIX
+// does not mount it at boot. Using the directory below it instead would fill the
+// root file system of the host.
+func ensureWpool(ctx context.Context) error {
+	wpoolMu.Lock()
+	defer wpoolMu.Unlock()
+	data, err := os.ReadFile(etcFilesystems)
+	if err != nil {
+		return err
+	}
+	if !hasStanza(string(data), wpoolBase) {
+		return nil
+	}
+	unlock, err := lockWPAR(wpoolBase) // against other shims
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if mounted, err := mountPoints(); err != nil || mounted[wpoolBase] {
+		return err
+	}
+	if runHostCmd("mount", wpoolBase) == nil {
+		return nil
+	}
+	log.G(ctx).Warnf("wpar: %s cannot be mounted; repairing it", wpoolBase)
+	fsckErr := runHostCmd("fsck", "-y", wpoolBase)
+	if err := runHostCmd("mount", wpoolBase); err != nil {
+		return errors.Join(err, fsckErr)
+	}
+	return nil
+}
 
 // haveTemplate reports whether there is a usable template. The /usr of a WPAR
 // is the one of the host, so a root from another level of AIX does not fit it.
@@ -301,6 +336,9 @@ func (w *WPAR) Create(ctx context.Context) (retErr error) {
 	}
 	baseDir := "/wpars/" + w.name
 	if template {
+		if err := ensureWpool(ctx); err != nil {
+			return err
+		}
 		baseDir = wpoolBase + "/" + w.name
 		w.mu.Lock()
 		w.wpool = baseDir
@@ -437,6 +475,9 @@ func modifyFilesystemsAtomic(fn func([]byte) ([]byte, error)) error {
 	if err != nil {
 		return err
 	}
+	if bytes.Equal(newData, data) {
+		return nil
+	}
 
 	// Preserve the original mode (AIX ships /etc/filesystems as 0664).
 	fi, err := os.Stat(etcFilesystems)
@@ -447,6 +488,7 @@ func modifyFilesystemsAtomic(fn func([]byte) ([]byte, error)) error {
 
 	tmp := etcFilesystems + ".tmp"
 	if err := os.WriteFile(tmp, newData, mode); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write %s: %w", tmp, err)
 	}
 	// WriteFile's mode is subject to the umask, which would drop group write.
@@ -470,7 +512,9 @@ func copyRootfs(ctx context.Context, src, dst string) error {
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pax -rw -pe . %s: %w\n%s", dst, err, out.String())
+		// pax complains about each file, for example when the disk is full.
+		lines := strings.SplitAfterN(out.String(), "\n", 6)
+		return fmt.Errorf("pax -rw -pe . %s: %w\n%s", dst, err, strings.Join(lines[:min(len(lines), 5)], ""))
 	}
 	return nil
 }
@@ -922,18 +966,19 @@ func removeWPAR(ctx context.Context, name, wpoolDir string) error {
 			return fmt.Errorf("WPAR %s still exists after rmwpar", name)
 		}
 	}
-	if err := setFilesystems(name, ""); err != nil {
-		return err
-	}
-	for _, dir := range []string{baseDir, wpoolDir} {
-		if dir == "" {
-			continue
+	if wpoolDir != "" {
+		if err := ensureWpool(ctx); err != nil {
+			return err
 		}
-		if err := removeTree(dir); err != nil {
+		if err := removeTree(wpoolDir); err != nil {
 			return err
 		}
 	}
-	return nil
+	if err := removeTree(baseDir); err != nil {
+		return err
+	}
+	// Last, because it needs space in the root file system.
+	return setFilesystems(name, "")
 }
 
 // endPartitionCommands ends what a shim that died has left running for the WPAR

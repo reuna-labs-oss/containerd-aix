@@ -226,6 +226,13 @@ func stanzaMounts(data, wparName string) []string {
 	return mounts
 }
 
+// hasStanza reports whether /etc/filesystems has an entry for a mount point.
+func hasStanza(data, mountPoint string) bool {
+	return slices.ContainsFunc(strings.Split(data, "\n"), func(line string) bool {
+		return strings.TrimRight(line, " \t\r") == mountPoint+":"
+	})
+}
+
 // installedLevels returns the filesets and levels in the output of lslpp -qLc,
 // one "fileset:level" per line, as build-wpar-template.sh records them.
 func installedLevels(lslpp string) string {

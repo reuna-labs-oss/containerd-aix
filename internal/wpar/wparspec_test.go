@@ -190,6 +190,16 @@ func TestWPARAttributes(t *testing.T) {
 	}
 }
 
+func TestHasStanza(t *testing.T) {
+	const data = "* /wpool: is a comment\n/wpool2:\n\tdev = /dev/a\n\n/wpool:\n\tdev = /dev/b\n"
+	if !hasStanza(data, "/wpool") || !hasStanza(data, "/wpool2") {
+		t.Error("an entry was not found")
+	}
+	if hasStanza(data, "/wp") || hasStanza("* /wpool:\n/wpool/x:\n", "/wpool") {
+		t.Error("found an entry that is not there")
+	}
+}
+
 func TestStanzas(t *testing.T) {
 	const before = "* a comment\n/:\n\tdev\t= /dev/hd4\n\n/wpars/wab:\n\tdev\t= /x\n\n/wpars/wabc:\n\tdev\t= /y\n\n/wpars/wab/usr:\n\tdev\t= /usr\n\n"
 	fs := wparFilesystems("/wpool/wab", "/run/b/wpar-io", true, []HostMount{{Source: "/srv", Destination: "/data", ReadOnly: true, NoDev: true}})
