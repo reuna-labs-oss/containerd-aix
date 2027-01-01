@@ -122,7 +122,9 @@ shim copies that instead:
 
 `-p` gives the copies in `/wpool` a file system of their own, without a log, which
 makes them much faster. The shim refuses a template from another level of AIX, so
-build it again after an update. Without a template the shim uses `mkwpar`.
+build it again after an update. Without a template the shim uses `mkwpar`. For
+Kubernetes that is too slow: the kubelet gives up after two minutes
+(`runtimeRequestTimeout`).
 
 The shim adds the file systems of a WPAR to `/etc/filesystems` and removes them
 with it. AIX has no lock for that file, so do not edit it by hand while containers

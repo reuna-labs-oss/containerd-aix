@@ -17,7 +17,7 @@
 package wpar
 
 import (
-	"slices"
+	"reflect"
 	"testing"
 )
 
@@ -63,20 +63,28 @@ func TestSignalledExitCode(t *testing.T) {
 
 func TestPartitionCommands(t *testing.T) {
 	const ps = `
- 10 /usr/bin/perl32 -wT /usr/sbin/mkwpar -n w12 -h box -d /wpars/w12
- 11 /usr/bin/ksh /usr/sbin/stopwpar -F w12
- 12 pax -rw -pe . /wpool/w12
- 13 /usr/bin/perl32 -wT /usr/sbin/mkwpar -n w123
- 14 /data/containerd-shim-wpar-v1 -id abcw12 -bundle /run/w12
- 15 vi /tmp/notes about mkwpar w12
- 16 pax -rw -pe . /wpool/hw12
- 17 <defunct>
+ 10 1 /usr/bin/perl32 -wT /usr/sbin/mkwpar -n w12 -h box -d /wpars/w12
+ 11 1 /usr/bin/ksh /usr/sbin/stopwpar -F w12
+ 12 1 pax -rw -pe . /wpool/w12
+ 13 1 /usr/bin/perl32 -wT /usr/sbin/mkwpar -n w123
+ 14 1 /data/containerd-shim-wpar-v1 -id abcw12 -bundle /run/w12
+ 15 1 vi /tmp/notes about mkwpar w12
+ 16 1 pax -rw -pe . /wpool/hw12
+ 17 1 <defunct>
+ 20 10 /usr/bin/ksh /usr/lib/corrals/populate w12 /wpars/w12 no no box
+ 22 21 /usr/sbin/installp -Or
+ 21 20 /usr/bin/ksh /usr/sbin/syncroot -a
 `
-	want := []partitionCommand{{10, "mkwpar"}, {11, "stopwpar"}, {12, "pax"}}
-	if got := partitionCommands(ps, "w12"); !slices.Equal(got, want) {
+	want := []partitionCommand{
+		{10, "mkwpar", []int{10, 20, 21, 22}},
+		{11, "stopwpar", []int{11}},
+		{12, "pax", []int{12}},
+		{20, "populate", []int{20, 21, 22}},
+	}
+	if got := partitionCommands(ps, "w12"); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
-	if got := partitionCommands(ps, "hw12"); !slices.Equal(got, []partitionCommand{{16, "pax"}}) {
+	if got := partitionCommands(ps, "hw12"); !reflect.DeepEqual(got, []partitionCommand{{16, "pax", []int{16}}}) {
 		t.Errorf("hw12: got %v", got)
 	}
 }

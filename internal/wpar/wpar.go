@@ -948,7 +948,7 @@ func endPartitionCommands(name string) error {
 		return err
 	}
 	for {
-		out, err := exec.Command("/usr/bin/ps", "-A", "-o", "pid=", "-o", "args=").Output()
+		out, err := exec.Command("/usr/bin/ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "args=").Output()
 		if err != nil {
 			return fmt.Errorf("ps: %w", err)
 		}
@@ -961,11 +961,19 @@ func endPartitionCommands(name string) error {
 			return nil
 		}
 		for _, c := range cmds {
-			// mkwpar undoes its work on SIGTERM. The others are left to
-			// finish: ended halfway, they leave the WPAR in transition.
-			if (c.name == "mkwpar" || c.name == "pax") && !signalled[c.pid] {
-				signalled[c.pid] = true
-				_ = unix.Kill(c.pid, unix.SIGTERM)
+			// mkwpar undoes its work on SIGTERM, but only once the command
+			// that it runs at the time has ended, which can take minutes.
+			// The others are left to finish: ended halfway, they leave the
+			// WPAR in transition.
+			switch c.name {
+			case "mkwpar", "populate", "pax":
+				// Once only: what mkwpar runs after that is its cleanup.
+				if !signalled[c.pid] {
+					for _, pid := range c.tree {
+						signalled[pid] = true
+						_ = unix.Kill(pid, unix.SIGTERM)
+					}
+				}
 			}
 		}
 		if time.Now().After(deadline) {

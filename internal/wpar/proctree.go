@@ -111,25 +111,32 @@ func signalledExitCode(exitCode, sent uint32) uint32 {
 type partitionCommand struct {
 	pid  int
 	name string
+	// tree holds the PIDs of the command and all its descendants.
+	tree []int
 }
 
 // partitionCommands finds the commands that work on the WPAR, or the directory
-// in /wpool, called name in the output of "ps -A -o pid= -o args=".
+// in /wpool, called name in the output of "ps -A -o pid= -o ppid= -o args=".
 func partitionCommands(out, name string) []partitionCommand {
 	var cmds []partitionCommand
+	children := map[int][]int{}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
-		if len(f) < 2 {
+		if len(f) < 3 {
 			continue
 		}
-		pid, err := strconv.Atoi(f[0])
-		if err != nil {
+		pid, err1 := strconv.Atoi(f[0])
+		ppid, err2 := strconv.Atoi(f[1])
+		if err1 != nil || err2 != nil {
 			continue
 		}
+		children[ppid] = append(children[ppid], pid)
+		f = f[2:]
 		// Most are scripts: PERL -wT /usr/sbin/mkwpar -n NAME ...
-		i := slices.IndexFunc(f[1:], func(w string) bool {
+		i := slices.IndexFunc(f, func(w string) bool {
 			switch path.Base(w) {
-			case "mkwpar", "startwpar", "stopwpar", "rmwpar", "pax":
+			// populate is the part of mkwpar that installs the files.
+			case "mkwpar", "populate", "startwpar", "stopwpar", "rmwpar", "pax":
 				return true
 			}
 			return false
@@ -137,10 +144,20 @@ func partitionCommands(out, name string) []partitionCommand {
 		if i < 0 || i > 2 {
 			continue
 		}
-		args := f[i+2:]
-		if slices.ContainsFunc(args, func(w string) bool { return path.Base(w) == name }) {
-			cmds = append(cmds, partitionCommand{pid: pid, name: path.Base(f[i+1])})
+		if slices.ContainsFunc(f[i+1:], func(w string) bool { return path.Base(w) == name }) {
+			cmds = append(cmds, partitionCommand{pid: pid, name: path.Base(f[i])})
 		}
+	}
+	for i := range cmds {
+		tree := []int{cmds[i].pid}
+		for j := 0; j < len(tree); j++ {
+			for _, pid := range children[tree[j]] {
+				if !slices.Contains(tree, pid) {
+					tree = append(tree, pid)
+				}
+			}
+		}
+		cmds[i].tree = tree
 	}
 	return cmds
 }
