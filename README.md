@@ -1,3 +1,5 @@
+> **This is a fork: containerd for AIX**, on the branch `aix-host-mode`. It runs containers in AIX workload partitions (WPARs) or directly on the host, and is the container runtime of [AIXShift](https://github.com/reuna-labs-oss/aixshift), which has binaries and says what works. The rest of this page is the original README.
+
 ![containerd banner light mode](https://raw.githubusercontent.com/cncf/artwork/master/projects/containerd/horizontal/color/containerd-horizontal-color.png#gh-light-mode-only)
 ![containerd banner dark mode](https://raw.githubusercontent.com/cncf/artwork/master/projects/containerd/horizontal/white/containerd-horizontal-white.png#gh-dark-mode-only)
 
