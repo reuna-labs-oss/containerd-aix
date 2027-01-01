@@ -21,13 +21,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/content/testsuite"
 	"github.com/containerd/containerd/v2/core/leases"
+	"github.com/containerd/containerd/v2/core/metadata/boltutil"
+	"github.com/containerd/containerd/v2/internal/fsverity"
 	"github.com/containerd/containerd/v2/pkg/labels"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/plugins/content/local"
@@ -92,6 +99,234 @@ func TestContent(t *testing.T) {
 		t, "metadata", createContentStoreWithPolicy([]DBOpt{
 			WithPolicyIsolated,
 		}...))
+}
+
+// finalizeStore observes when backend finalization runs.
+type finalizeStore struct {
+	content.Store
+	deferred bool
+	finalize func(context.Context)
+}
+
+func (s *finalizeStore) Writer(ctx context.Context, opts ...content.WriterOpt) (content.Writer, error) {
+	w, err := s.Store.Writer(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &finalizeWriter{Writer: w, s: s}, nil
+}
+
+func (s *finalizeStore) FinalizeBlob(ctx context.Context, _ digest.Digest) { s.finalize(ctx) }
+
+type finalizeWriter struct {
+	content.Writer
+	s *finalizeStore
+}
+
+func (w *finalizeWriter) DeferFinalize() { w.s.deferred = true }
+
+func TestContentFinalizeOutsideTransaction(t *testing.T) {
+	for _, callerTransaction := range []bool{false, true} {
+		t.Run(fmt.Sprintf("callerTransaction=%v", callerTransaction), func(t *testing.T) {
+			ctx, db := testDB(t)
+			cs := db.ContentStore().(*contentStore)
+			blob := []byte("finalize after metadata transaction")
+			dgst := digest.FromBytes(blob)
+			finalized := make(chan struct{})
+			cs.Store = &finalizeStore{Store: cs.Store, finalize: func(context.Context) {
+				defer close(finalized)
+				if _, err := cs.Info(ctx, dgst); err != nil {
+					t.Errorf("content not committed before finalization: %v", err)
+				}
+				// Fails if finalization runs while the write transaction is open.
+				done := make(chan error, 1)
+				go func() {
+					done <- db.Update(func(tx *bolt.Tx) error {
+						_, err := tx.CreateBucketIfNotExists([]byte("finalize-test"))
+						return err
+					})
+				}()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Error("finalization blocked an unrelated metadata write")
+				}
+			}}
+
+			w, err := cs.Writer(ctx, content.WithRef("finalize"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			if _, err := w.Write(blob); err != nil {
+				t.Fatal(err)
+			}
+			commit := func(ctx context.Context) error {
+				return w.Commit(ctx, int64(len(blob)), dgst)
+			}
+			if callerTransaction {
+				err = db.Update(func(tx *bolt.Tx) error {
+					if err := commit(boltutil.WithTransaction(ctx, tx)); err != nil {
+						return err
+					}
+					select {
+					case <-finalized:
+						t.Error("finalized before the caller's transaction committed")
+					default:
+					}
+					return nil
+				})
+			} else {
+				err = commit(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-finalized:
+			case <-time.After(20 * time.Second):
+				t.Fatal("content was not finalized")
+			}
+			if !cs.Store.(*finalizeStore).deferred {
+				t.Error("finalization was not deferred by the metadata writer")
+			}
+		})
+	}
+}
+
+func TestContentSharedCommitFinalizesAfterRollback(t *testing.T) {
+	ctx, db := testDB(t)
+	cs := db.ContentStore().(*contentStore)
+	root := t.TempDir()
+	backend, err := local.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.Store = backend
+	cs.shared = true
+	blob := []byte("published by a rolled back commit")
+	desc := ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+
+	w, err := cs.Writer(ctx, content.WithRef("rollback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.Write(blob); err != nil {
+		t.Fatal(err)
+	}
+	rollback := errors.New("rollback")
+	if err := db.Update(func(tx *bolt.Tx) error {
+		if err := w.Commit(boltutil.WithTransaction(ctx, tx), desc.Size, desc.Digest); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatalf("expected rollback, got %v", err)
+	}
+
+	// The backend blob exists, so the retry takes the shared path and never
+	// reaches the backend commit.
+	retry, err := cs.Writer(ctx, content.WithRef("rollback"), content.WithDescriptor(desc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retry.Close()
+	if retry.(*namespacedWriter).w != nil {
+		t.Fatal("expected a shared writer")
+	}
+	if err := retry.Commit(ctx, desc.Size, desc.Digest); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(root, "blobs", desc.Digest.Algorithm().String(), desc.Digest.Encoded())
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode()&0222 != 0 {
+		t.Errorf("blob left writable: %v", fi.Mode())
+	}
+	if ok, _ := fsverity.IsSupported(filepath.Dir(path)); ok {
+		if enabled, err := fsverity.IsEnabled(path); err != nil || !enabled {
+			t.Errorf("blob not sealed: enabled=%v err=%v", enabled, err)
+		}
+	} else {
+		t.Log("fsverity not supported, skipping seal check")
+	}
+}
+
+func TestContentFinalizeOutsideMetadataLocks(t *testing.T) {
+	ctx, db := testDB(t)
+	cs := db.ContentStore().(*contentStore)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	cs.Store = &finalizeStore{Store: cs.Store, finalize: func(context.Context) {
+		close(entered)
+		<-release
+	}}
+
+	blob := []byte("finalize outside metadata locks")
+	w, err := cs.Writer(ctx, content.WithRef("locks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.Write(blob); err != nil {
+		t.Fatal(err)
+	}
+	committed := make(chan error, 1)
+	go func() { committed <- w.Commit(ctx, int64(len(blob)), digest.FromBytes(blob)) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("commit did not finalize")
+	}
+
+	// Garbage collection takes both locks exclusively. Neither may wait on
+	// finalization, or unrelated writes queue behind it.
+	for name, l := range map[string]*sync.RWMutex{"db": &db.wlock, "content": &cs.l} {
+		locked := make(chan struct{})
+		go func() {
+			l.Lock()
+			l.Unlock()
+			close(locked)
+		}()
+		select {
+		case <-locked:
+		case <-time.After(10 * time.Second):
+			unblock()
+			<-committed
+			t.Fatalf("%s lock held during finalization", name)
+		}
+	}
+	updated := make(chan error, 1)
+	go func() {
+		updated <- db.Update(func(tx *bolt.Tx) error {
+			_, err := tx.CreateBucketIfNotExists([]byte("finalize-locks"))
+			return err
+		})
+	}()
+	select {
+	case err := <-updated:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		unblock()
+		<-committed
+		t.Fatal("finalization blocked an unrelated metadata write")
+	}
+	unblock()
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestContentLeased(t *testing.T) {
@@ -233,4 +468,162 @@ func checkIngestLeased(ctx context.Context, db *DB, ref string) error {
 
 		return nil
 	})
+}
+
+// cleanerStore records calls to Delete and Cleanup on a backend store.
+type cleanerStore struct {
+	content.Store
+	mu      sync.Mutex
+	calls   []string
+	cleanup func() error
+	// deleteErr, when set, is returned by the second call to Delete.
+	deleteErr error
+	deletes   int
+}
+
+func (s *cleanerStore) Delete(ctx context.Context, dgst digest.Digest) error {
+	s.mu.Lock()
+	s.calls = append(s.calls, "delete")
+	s.deletes++
+	fail := s.deleteErr != nil && s.deletes == 2
+	s.mu.Unlock()
+	if fail {
+		return s.deleteErr
+	}
+	return s.Store.Delete(ctx, dgst)
+}
+
+func (s *cleanerStore) Cleanup(ctx context.Context) error {
+	s.mu.Lock()
+	s.calls = append(s.calls, "cleanup")
+	s.mu.Unlock()
+	return s.cleanup()
+}
+
+func (s *cleanerStore) record() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.calls...)
+}
+
+func TestContentCleanup(t *testing.T) {
+	cleanupErr := errors.New("cleanup failed")
+	deleteErr := errors.New("delete failed")
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
+		cleanup   error
+		expected  []error
+	}{
+		{name: "Success"},
+		{name: "NotImplemented", cleanup: errdefs.ErrNotImplemented},
+		{name: "Error", cleanup: cleanupErr, expected: []error{cleanupErr}},
+		// Cleanup releases the content deleted before the sweep failed.
+		{name: "PartialSweep", deleteErr: deleteErr, expected: []error{deleteErr}},
+		{name: "PartialSweepError", deleteErr: deleteErr, cleanup: cleanupErr, expected: []error{deleteErr, cleanupErr}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := namespaces.WithNamespace(context.Background(), "testing")
+			td := t.TempDir()
+
+			lcs, err := local.NewStore(filepath.Join(td, "content"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bdb, err := bolt.Open(filepath.Join(td, "metadata.db"), 0660, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bdb.Close()
+
+			backend := &cleanerStore{Store: lcs, deleteErr: tc.deleteErr}
+			db := NewDB(bdb, backend, nil)
+			if err := db.Init(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			var locked bool
+			backend.cleanup = func() error {
+				// Cleanup must run after the content lock is released.
+				if db.cs.l.TryLock() {
+					db.cs.l.Unlock()
+				} else {
+					locked = true
+				}
+				return tc.cleanup
+			}
+
+			for _, blob := range [][]byte{[]byte("unreferenced 1"), []byte("unreferenced 2")} {
+				desc := ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+				if err := content.WriteBlob(ctx, db.ContentStore(), desc.Digest.String(), bytes.NewReader(blob), desc); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.ContentStore().Delete(ctx, desc.Digest); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			_, err = db.cs.garbageCollect(ctx)
+			if tc.expected == nil && err != nil {
+				t.Fatalf("garbageCollect() = %v, want nil", err)
+			}
+			for _, expected := range tc.expected {
+				if !errors.Is(err, expected) {
+					t.Errorf("garbageCollect() = %v, want error matching %v", err, expected)
+				}
+			}
+			if locked {
+				t.Fatal("cleanup called while holding the content lock")
+			}
+			if calls := backend.record(); !slices.Equal(calls, []string{"delete", "delete", "cleanup"}) {
+				t.Fatalf("backend calls = %v, want [delete delete cleanup]", calls)
+			}
+		})
+	}
+}
+
+// TestContentCleanupGarbageCollect checks that a synchronous garbage
+// collection waits for the backend to clean up deleted content.
+func TestContentCleanupGarbageCollect(t *testing.T) {
+	ctx := namespaces.WithNamespace(context.Background(), "testing")
+	td := t.TempDir()
+
+	lcs, err := local.NewStore(filepath.Join(td, "content"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bdb, err := bolt.Open(filepath.Join(td, "metadata.db"), 0660, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bdb.Close()
+
+	var cleaned atomic.Bool
+	backend := &cleanerStore{Store: lcs, cleanup: func() error {
+		cleaned.Store(true)
+		return nil
+	}}
+	db := NewDB(bdb, backend, nil)
+	if err := db.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	blob := []byte("unreferenced")
+	desc := ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+	if err := content.WriteBlob(ctx, db.ContentStore(), "blob", bytes.NewReader(blob), desc); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ContentStore().Delete(ctx, desc.Digest); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.GarbageCollect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !cleaned.Load() {
+		t.Fatal("garbage collection returned before cleanup")
+	}
+	if _, err := lcs.Info(ctx, desc.Digest); !errdefs.IsNotFound(err) {
+		t.Fatalf("expected deleted content in backend, got %v", err)
+	}
 }

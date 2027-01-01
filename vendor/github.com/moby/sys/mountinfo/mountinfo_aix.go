@@ -1,5 +1,4 @@
 //go:build aix
-// +build aix
 
 package mountinfo
 
@@ -106,27 +105,34 @@ func parseMountOutput(data []byte, filter FilterFunc) ([]*Info, error) {
 			Options:    options,
 		}
 
+		var skip, stop bool
 		if filter != nil {
-			skip, stop := filter(m)
-			if skip {
-				if stop {
-					break
-				}
-				continue
-			}
+			skip, stop = filter(m)
 		}
-
-		infos = append(infos, m)
+		if !skip {
+			infos = append(infos, m)
+		}
+		if stop {
+			break
+		}
 	}
 	return infos, scanner.Err()
 }
 
-// mounted reports whether the given path is a mount point by checking the
-// mount table for an exact mountpoint match.
+// mounted looks path up in the mount table. Comparing st_dev with the parent's,
+// as other platforms do, would miss namefs mounts of the same file system.
 func mounted(path string) (bool, error) {
-	entries, err := GetMounts(SingleEntryFilter(path))
+	path, err := normalizePath(path)
 	if err != nil {
 		return false, err
 	}
-	return len(entries) > 0, nil
+	return mountedByMountinfo(path)
+}
+
+func mountOf(path string) (*Info, error) {
+	return mountOfByParentsSlow(path)
+}
+
+func submounts(path string) ([]*Info, error) {
+	return submountsByPrefixSlow(path)
 }

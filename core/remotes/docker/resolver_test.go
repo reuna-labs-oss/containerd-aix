@@ -44,6 +44,43 @@ import (
 	remoteerrors "github.com/containerd/containerd/v2/core/remotes/errors"
 )
 
+func TestRequestFieldsOmitCredentialHeaders(t *testing.T) {
+	req := &http.Request{
+		Method: http.MethodGet,
+		Header: http.Header{
+			"Authorization":       {"example-auth"},
+			"pRoXy-Authorization": {"example-proxy-auth"},
+			"Cookie":              {"session=example-session", "other=example-other"},
+			"Cookie2":             {"example-legacy-cookie"},
+			"Accept":              {"application/json", "*/*"},
+		},
+	}
+	headers := req.Header.Clone()
+	assert.Equal(t, map[string]any{
+		"request.method":          http.MethodGet,
+		"request.header.accept":   "application/json",
+		"request.header.accept.1": "*/*",
+	}, requestFields(req))
+	assert.Equal(t, headers, req.Header)
+}
+
+func TestResponseFieldsOmitCookieHeaders(t *testing.T) {
+	resp := &http.Response{
+		Status: "200 OK",
+		Header: http.Header{
+			"sEt-CoOkIe":   {"session=example-session", "other=example-other"},
+			"Set-Cookie2":  {"session=example-legacy-session"},
+			"Content-Type": {"application/json"},
+		},
+	}
+	headers := resp.Header.Clone()
+	assert.Equal(t, map[string]any{
+		"response.status":              "200 OK",
+		"response.header.content-type": "application/json",
+	}, responseFields(resp))
+	assert.Equal(t, headers, resp.Header)
+}
+
 func TestHTTPResolver(t *testing.T) {
 	s := func(h http.Handler) (string, ResolverOptions, func()) {
 		s := httptest.NewServer(h)
@@ -690,16 +727,16 @@ func TestRequestSanitize(t *testing.T) {
 				path:   "/path/v2?zzz=123&aaa=456&aaa=789",
 				host:   RegistryHost{Host: "registry.example.test", Scheme: "https", Path: "/path/v2"},
 			},
-			expected: "https://registry.example.test/path/v2?aaa=REDACTED&aaa=REDACTED&zzz=REDACTED",
+			expected: "https://registry.example.test/path/v2?aaa=%5BREDACTED%5D&zzz=%5BREDACTED%5D",
 		},
 		{
-			doc: "with query namespace preserved",
+			doc: "with query including ns",
 			request: request{
 				method: http.MethodGet,
 				path:   "/path/v2?aaa=123&ns=docker.io",
 				host:   RegistryHost{Host: "registry.example.test", Scheme: "https", Path: "/path/v2"},
 			},
-			expected: "https://registry.example.test/path/v2?aaa=REDACTED&ns=docker.io",
+			expected: "https://registry.example.test/path/v2?aaa=%5BREDACTED%5D&ns=%5BREDACTED%5D",
 		},
 		{
 			doc: "with empty query values",
@@ -708,7 +745,7 @@ func TestRequestSanitize(t *testing.T) {
 				path:   "/path/v2?aaa=&bbb=&bbb",
 				host:   RegistryHost{Host: "registry.example.test", Scheme: "https", Path: "/path/v2"},
 			},
-			expected: "https://registry.example.test/path/v2?aaa=&bbb=&bbb=",
+			expected: "https://registry.example.test/path/v2?aaa=%5BREDACTED%5D&bbb=%5BREDACTED%5D",
 		},
 		{
 			doc: "with fragment",
@@ -717,7 +754,7 @@ func TestRequestSanitize(t *testing.T) {
 				path:   "/path/v2#?zzz=123&aaa=456&aaa=789",
 				host:   RegistryHost{Host: "registry.example.test", Scheme: "https", Path: "/path/v2"},
 			},
-			expected: "https://registry.example.test/path/v2#?zzz=123&aaa=456&aaa=789",
+			expected: "https://registry.example.test/path/v2",
 		},
 		{
 			doc: "with auth",
@@ -735,7 +772,7 @@ func TestRequestSanitize(t *testing.T) {
 				path:   "/path/v2?zzz=123&aaa=456&aaa=789",
 				host:   RegistryHost{Host: "user:pass@registry.example.test", Scheme: "https", Path: "/path/v2"},
 			},
-			expected: "https://user:xxxxx@registry.example.test/path/v2?aaa=REDACTED&aaa=REDACTED&zzz=REDACTED",
+			expected: "https://user:xxxxx@registry.example.test/path/v2?aaa=%5BREDACTED%5D&zzz=%5BREDACTED%5D",
 		},
 		{
 			doc: "with auth and fragment",
@@ -744,7 +781,7 @@ func TestRequestSanitize(t *testing.T) {
 				path:   "/path/v2#?zzz=123&aaa=456&aaa=789",
 				host:   RegistryHost{Host: "user:pass@registry.example.test", Scheme: "https", Path: "/path/v2"},
 			},
-			expected: "https://user:xxxxx@registry.example.test/path/v2#?zzz=123&aaa=456&aaa=789",
+			expected: "https://user:xxxxx@registry.example.test/path/v2",
 		},
 		{
 			doc: "malformed missing protocol scheme",
@@ -753,7 +790,7 @@ func TestRequestSanitize(t *testing.T) {
 				path:   "/path/v2?aaa=123&bbb=456&bbb=789",
 				host:   RegistryHost{Host: "registry.example.test", Scheme: "", Path: "/path/v2"},
 			},
-			expected: "://registry.example.test/path/v2?aaa=123&bbb=456&bbb=789",
+			expected: "[REDACTED]",
 		},
 	}
 

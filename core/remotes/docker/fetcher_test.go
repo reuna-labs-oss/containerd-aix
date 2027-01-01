@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/containerd/log"
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -805,54 +806,190 @@ func TestFetcherDescURLsDoesNotForwardResolverHeaders(t *testing.T) {
 	}
 }
 
-func TestIsRegistryOrigin(t *testing.T) {
+func TestMatchingRegistryHost(t *testing.T) {
 	tests := []struct {
-		name          string
-		descriptorURL string
-		registryHost  RegistryHost
-		want          bool
+		name           string
+		refHost        string
+		descriptorURL  string
+		registryHost   RegistryHost
+		excludeMirrors bool
+		want           bool
 	}{
 		{
-			name:          "https implicit and explicit default port",
-			descriptorURL: "https://example.com/layer",
-			registryHost:  RegistryHost{Scheme: "https", Host: "example.com:443"},
-			want:          true,
+			name:           "https implicit and explicit default port",
+			refHost:        "example.com:443",
+			descriptorURL:  "https://example.com/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com:443"},
+			excludeMirrors: true,
+			want:           true,
 		},
 		{
-			name:          "https explicit and implicit default port",
-			descriptorURL: "https://example.com:443/layer",
-			registryHost:  RegistryHost{Scheme: "https", Host: "example.com"},
-			want:          true,
+			name:           "https explicit and implicit default port",
+			refHost:        "example.com",
+			descriptorURL:  "https://example.com:443/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           true,
 		},
 		{
-			name:          "http implicit and explicit default port",
-			descriptorURL: "http://example.com/layer",
-			registryHost:  RegistryHost{Scheme: "http", Host: "example.com:80"},
-			want:          true,
+			name:           "http implicit and explicit default port",
+			refHost:        "example.com:80",
+			descriptorURL:  "http://example.com/layer",
+			registryHost:   RegistryHost{Scheme: "http", Host: "example.com:80"},
+			excludeMirrors: true,
+			want:           true,
 		},
 		{
-			name:          "matching non-default port",
-			descriptorURL: "https://example.com:8443/layer",
-			registryHost:  RegistryHost{Scheme: "https", Host: "example.com:8443"},
-			want:          true,
+			name:           "matching non-default port",
+			refHost:        "example.com:8443",
+			descriptorURL:  "https://example.com:8443/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com:8443"},
+			excludeMirrors: true,
+			want:           true,
 		},
 		{
-			name:          "different non-default port",
-			descriptorURL: "https://example.com:8443/layer",
-			registryHost:  RegistryHost{Scheme: "https", Host: "example.com"},
-			want:          false,
+			name:           "different non-default port",
+			refHost:        "example.com",
+			descriptorURL:  "https://example.com:8443/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           false,
 		},
 		{
-			name:          "different scheme",
-			descriptorURL: "http://example.com/layer",
-			registryHost:  RegistryHost{Scheme: "https", Host: "example.com"},
-			want:          false,
+			name:           "different scheme",
+			refHost:        "example.com",
+			descriptorURL:  "http://example.com/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           false,
 		},
 		{
-			name:          "different hostname",
-			descriptorURL: "https://cdn.example.com/layer",
-			registryHost:  RegistryHost{Scheme: "https", Host: "example.com"},
-			want:          false,
+			name:           "different hostname",
+			refHost:        "example.com",
+			descriptorURL:  "https://cdn.example.com/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           false,
+		},
+		{
+			name:           "ref without port matches registry host with default https port",
+			refHost:        "example.com",
+			descriptorURL:  "https://example.com/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com:443"},
+			excludeMirrors: true,
+			want:           true,
+		},
+		{
+			name:           "ref with default https port matches registry host without port",
+			refHost:        "example.com:443",
+			descriptorURL:  "https://example.com:443/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           true,
+		},
+		{
+			name:           "docker.io canonical registry-1.docker.io",
+			refHost:        "docker.io",
+			descriptorURL:  "https://registry-1.docker.io/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "registry-1.docker.io"},
+			excludeMirrors: true,
+			want:           true,
+		},
+		{
+			name:           "ASCII case-insensitive hostname match",
+			refHost:        "example.com",
+			descriptorURL:  "https://EXAMPLE.COM/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           true,
+		},
+		{
+			name:           "proxy mirror excluded from same-origin matching when excludeMirrors is true",
+			refHost:        "upstream.example.com",
+			descriptorURL:  "https://mirror.internal/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "mirror.internal"},
+			excludeMirrors: true,
+			want:           false,
+		},
+		{
+			name:           "proxy mirror included in same-origin matching when excludeMirrors is false",
+			refHost:        "upstream.example.com",
+			descriptorURL:  "https://mirror.internal/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "mirror.internal"},
+			excludeMirrors: false,
+			want:           true,
+		},
+		{
+			name:           "Unicode Kelvin sign does not fold to ASCII k",
+			refHost:        "my_host_k",
+			descriptorURL:  "https://my_host_\u212a/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "my_host_k"},
+			excludeMirrors: true,
+			want:           false,
+		},
+		{
+			name:           "Unicode long-s does not fold to ASCII s",
+			refHost:        "my_host_s",
+			descriptorURL:  "https://my_host_\u017f/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "my_host_s"},
+			excludeMirrors: true,
+			want:           false,
+		},
+		{
+			name:           "trailing dot on hostname does not match",
+			refHost:        "example.com",
+			descriptorURL:  "https://example.com./layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           false,
+		},
+		{
+			name:           "userinfo on matching origin",
+			refHost:        "example.com",
+			descriptorURL:  "https://user:pass@example.com/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           true,
+		},
+		{
+			name:           "IPv6 literal matching non-default port",
+			refHost:        "[::1]:5000",
+			descriptorURL:  "https://[::1]:5000/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "[::1]:5000"},
+			excludeMirrors: true,
+			want:           true,
+		},
+		{
+			name:           "IPv6 literal implicit and explicit default port",
+			refHost:        "[2001:db8::1]",
+			descriptorURL:  "https://[2001:db8::1]:443/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "[2001:db8::1]"},
+			excludeMirrors: true,
+			want:           true,
+		},
+		{
+			name:           "IPv6 literal different port",
+			refHost:        "[::1]:5000",
+			descriptorURL:  "https://[::1]:5001/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "[::1]:5000"},
+			excludeMirrors: true,
+			want:           false,
+		},
+		{
+			name:           "https URL with http default port 80 does not match https registry",
+			refHost:        "example.com",
+			descriptorURL:  "https://example.com:80/layer",
+			registryHost:   RegistryHost{Scheme: "https", Host: "example.com"},
+			excludeMirrors: true,
+			want:           false,
+		},
+		{
+			name:           "http URL with https default port 443 does not match http registry",
+			refHost:        "example.com",
+			descriptorURL:  "http://example.com:443/layer",
+			registryHost:   RegistryHost{Scheme: "http", Host: "example.com"},
+			excludeMirrors: true,
+			want:           false,
 		},
 	}
 
@@ -860,7 +997,8 @@ func TestIsRegistryOrigin(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			u, err := url.Parse(test.descriptorURL)
 			require.NoError(t, err)
-			assert.Equal(t, test.want, isRegistryOrigin(u, []RegistryHost{test.registryHost}))
+			_, got := matchingRegistryHost(u, test.refHost, []RegistryHost{test.registryHost}, test.excludeMirrors)
+			assert.Equal(t, test.want, got)
 		})
 	}
 }
@@ -976,6 +1114,90 @@ func TestFetcherBlobEndpointForwardsResolverHeaders(t *testing.T) {
 		assert.Equal(t, "should-stay", hdr.Get("X-Test"))
 	case <-time.After(time.Second):
 		t.Fatal("blob server did not receive a request")
+	}
+}
+
+func TestFetcherSkipsHostsWithoutPull(t *testing.T) {
+	body := []byte("ok")
+	dgst := digest.FromBytes(body)
+
+	var pushRequests atomic.Int32
+	pushServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		pushRequests.Add(1)
+		rw.WriteHeader(http.StatusNotFound)
+	}))
+	defer pushServer.Close()
+
+	// manifestOnly exists only under the manifests endpoint, so
+	// FetchByDigest falls back to it.
+	manifestOnly := digest.FromString("manifest only")
+	pullServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/blobs/"+manifestOnly.String()) {
+			rw.WriteHeader(http.StatusNotFound)
+			return
+		}
+		rw.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		if r.Method == http.MethodGet {
+			_, _ = rw.Write(body)
+		}
+	}))
+	defer pullServer.Close()
+
+	refspec, err := reference.Parse("example.com/library/test:latest")
+	require.NoError(t, err)
+
+	var hosts []RegistryHost
+	for _, h := range []struct {
+		s    *httptest.Server
+		caps HostCapabilities
+	}{
+		{pushServer, HostCapabilityPush},
+		{pullServer, HostCapabilityPull},
+	} {
+		u, err := url.Parse(h.s.URL)
+		require.NoError(t, err)
+		hosts = append(hosts, RegistryHost{
+			Client:       h.s.Client(),
+			Host:         u.Host,
+			Scheme:       u.Scheme,
+			Capabilities: h.caps,
+		})
+	}
+	f := dockerFetcher{&dockerBase{
+		refspec:    refspec,
+		repository: "library/test",
+		hosts:      hosts,
+	}}
+
+	for _, tc := range []struct {
+		name  string
+		fetch func(context.Context) (io.ReadCloser, error)
+	}{
+		{"Fetch blob", func(ctx context.Context) (io.ReadCloser, error) {
+			return f.Fetch(ctx, ocispec.Descriptor{MediaType: "application/octet-stream", Digest: dgst, Size: int64(len(body))})
+		}},
+		{"Fetch manifest", func(ctx context.Context) (io.ReadCloser, error) {
+			return f.Fetch(ctx, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: dgst, Size: int64(len(body))})
+		}},
+		{"FetchByDigest blob", func(ctx context.Context) (io.ReadCloser, error) {
+			rc, _, err := f.FetchByDigest(ctx, dgst)
+			return rc, err
+		}},
+		{"FetchByDigest manifest", func(ctx context.Context) (io.ReadCloser, error) {
+			rc, _, err := f.FetchByDigest(ctx, manifestOnly)
+			return rc, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pushRequests.Store(0)
+			rc, err := tc.fetch(t.Context())
+			require.NoError(t, err)
+			got, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			require.NoError(t, rc.Close())
+			assert.Equal(t, body, got)
+			assert.Zero(t, pushRequests.Load(), "requests sent to push-only host")
+		})
 	}
 }
 
@@ -1557,4 +1779,172 @@ func TestFetcherOpenParallelWindowErrorAfterAdvance(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.NoError(t, returnsWithin(t, "close", rc.Close))
+}
+
+func TestFetchDescriptorURLs(t *testing.T) {
+	ctx := t.Context()
+	payload := []byte("foreign layer content")
+	dgst := digest.FromBytes(payload)
+
+	var externalHits atomic.Int32
+	externalServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		externalHits.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(externalServer.Close)
+
+	var registryHits atomic.Int32
+	var serveRegistryBlob atomic.Bool
+	serveRegistryBlob.Store(true)
+	registryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		registryHits.Add(1)
+		if !serveRegistryBlob.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(registryServer.Close)
+
+	ref := strings.TrimPrefix(registryServer.URL, "http://") + "/image:latest"
+	desc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    dgst,
+		Size:      int64(len(payload)),
+		URLs:      []string{externalServer.URL + "/layer?sig=secret-token"},
+	}
+
+	var logBuf bytes.Buffer
+	origOut := log.L.Logger.Out
+	origLevel := log.GetLevel()
+	log.L.Logger.SetOutput(&logBuf)
+	require.NoError(t, log.SetLevel("info"))
+	t.Cleanup(func() {
+		log.L.Logger.SetOutput(origOut)
+		_ = log.SetLevel(origLevel)
+	})
+
+	t.Run("default follows descriptor URLs with nil stats", func(t *testing.T) {
+		externalHits.Store(0)
+		registryHits.Store(0)
+		logBuf.Reset()
+
+		resolver := NewResolver(ResolverOptions{PlainHTTP: true})
+		resolver.(remotes.ResolverWithOptions).SetOptions(transfer.WithIgnoreDescriptorURLs(false))
+		fetcher, err := resolver.Fetcher(ctx, ref)
+		require.NoError(t, err)
+
+		rc, err := fetcher.Fetch(ctx, desc)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rc.Close() })
+
+		got, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+		assert.EqualValues(t, 1, externalHits.Load())
+		assert.EqualValues(t, 0, registryHits.Load())
+
+		logged := logBuf.String()
+		assert.Contains(t, logged, "following url in descriptor")
+		assert.Contains(t, logged, desc.Digest.String())
+		assert.Contains(t, logged, desc.MediaType)
+		assert.Contains(t, logged, ref)
+		assert.Contains(t, logged, externalServer.URL+"/layer?sig=%5BREDACTED%5D")
+		assert.NotContains(t, logged, "secret-token")
+	})
+
+	t.Run("follows descriptor URLs and increments stats counter", func(t *testing.T) {
+		externalHits.Store(0)
+		registryHits.Store(0)
+		logBuf.Reset()
+		var counter testCounter
+
+		resolver := NewResolver(ResolverOptions{PlainHTTP: true})
+		resolver.(remotes.ResolverWithOptions).SetOptions(
+			transfer.WithIgnoreDescriptorURLs(false),
+			transfer.WithResolverStats(&transfer.ImageResolverStats{DescriptorURLRequests: &counter}),
+		)
+		fetcher, err := resolver.Fetcher(ctx, ref)
+		require.NoError(t, err)
+
+		rc, err := fetcher.Fetch(ctx, desc)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rc.Close() })
+
+		got, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+		assert.EqualValues(t, 1, externalHits.Load())
+		assert.EqualValues(t, 0, registryHits.Load())
+		assert.EqualValues(t, 1, counter.Load())
+	})
+
+	t.Run("ignore skips descriptor URLs and falls back to registry", func(t *testing.T) {
+		externalHits.Store(0)
+		registryHits.Store(0)
+		serveRegistryBlob.Store(true)
+		logBuf.Reset()
+		var counter testCounter
+
+		resolver := NewResolver(ResolverOptions{PlainHTTP: true})
+		resolver.(remotes.ResolverWithOptions).SetOptions(
+			transfer.WithIgnoreDescriptorURLs(true),
+			transfer.WithResolverStats(&transfer.ImageResolverStats{DescriptorURLRequests: &counter}),
+		)
+		fetcher, err := resolver.Fetcher(ctx, ref)
+		require.NoError(t, err)
+
+		rc, err := fetcher.Fetch(ctx, desc)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rc.Close() })
+
+		got, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+		assert.EqualValues(t, 0, externalHits.Load())
+		assert.EqualValues(t, 1, registryHits.Load())
+		assert.EqualValues(t, 0, counter.Load())
+		assert.Contains(t, logBuf.String(), "skipping alternative urls in descriptor")
+	})
+
+	t.Run("ignore returns not found when registry lacks blob", func(t *testing.T) {
+		externalHits.Store(0)
+		registryHits.Store(0)
+		serveRegistryBlob.Store(false)
+		var counter testCounter
+
+		resolver := NewResolver(ResolverOptions{PlainHTTP: true})
+		resolver.(remotes.ResolverWithOptions).SetOptions(
+			transfer.WithIgnoreDescriptorURLs(true),
+			transfer.WithResolverStats(&transfer.ImageResolverStats{DescriptorURLRequests: &counter}),
+		)
+		fetcher, err := resolver.Fetcher(ctx, ref)
+		require.NoError(t, err)
+
+		rc, err := fetcher.Fetch(ctx, desc)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rc.Close() })
+
+		_, err = io.ReadAll(rc)
+		assert.ErrorIs(t, err, errdefs.ErrNotFound)
+		assert.EqualValues(t, 0, externalHits.Load())
+		assert.EqualValues(t, 1, registryHits.Load())
+		assert.EqualValues(t, 0, counter.Load())
+	})
+}
+
+type testCounter struct {
+	atomic.Int64
+}
+
+func (c *testCounter) Inc(vs ...float64) {
+	if len(vs) == 0 {
+		c.Add(1)
+		return
+	}
+	for _, v := range vs {
+		c.Add(int64(v))
+	}
 }

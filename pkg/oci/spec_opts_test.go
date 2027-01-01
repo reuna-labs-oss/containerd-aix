@@ -272,6 +272,8 @@ func TestWithDefaultSpec(t *testing.T) {
 		assert.NoError(t, populateDefaultWindowsSpec(ctx, &expected, c.ID))
 	case "darwin":
 		assert.NoError(t, populateDefaultDarwinSpec(&expected))
+	case "aix":
+		assert.NoError(t, populateDefaultAIXSpec(&expected))
 	default:
 		assert.NoError(t, populateDefaultUnixSpec(ctx, &expected, c.ID))
 	}
@@ -611,6 +613,51 @@ func TestWithImageConfigArgs(t *testing.T) {
 	}
 	if err := assertEqualsStringArrays(s.Process.Args, expectedArgs); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// An AIX spec has neither a Linux nor a Windows section.
+func TestWithImageConfigArgsAIX(t *testing.T) {
+	t.Parallel()
+
+	img, err := newFakeImage(ocispec.Image{
+		Platform: ocispec.Platform{OS: "aix", Architecture: "ppc64"},
+		Config: ocispec.ImageConfig{
+			Env:        []string{"z=bar", "y=baz"},
+			Entrypoint: []string{"/app/hello"},
+			Cmd:        []string{"--debug"},
+			User:       "100:200",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := Spec{Version: specs.Version, Root: &specs.Root{Path: t.TempDir()}}
+	c := containers.Container{ID: t.Name()}
+	for _, opt := range []SpecOpts{
+		WithEnv([]string{"x=foo", "y=boo"}),
+		WithImageConfigArgs(img, []string{"run"}),
+	} {
+		if err := opt(context.Background(), nil, &c, &s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := assertEqualsStringArrays(s.Process.Env, []string{"z=bar", "y=boo", "x=foo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertEqualsStringArrays(s.Process.Args, []string{"/app/hello", "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Process.Cwd != "/" {
+		t.Fatalf("unexpected cwd %q", s.Process.Cwd)
+	}
+	if s.Process.User.UID != 100 || s.Process.User.GID != 200 {
+		t.Fatalf("unexpected user %+v", s.Process.User)
+	}
+	if s.Linux != nil || s.Windows != nil {
+		t.Fatal("a platform section was added")
 	}
 }
 

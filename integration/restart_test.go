@@ -34,6 +34,9 @@ import (
 // Restart test must run sequentially.
 
 func TestContainerdRestart(t *testing.T) {
+	if runtimeHandlerIsRunsc() {
+		t.Skip("runsc sandboxes do not survive containerd restart; state recovery is not supported")
+	}
 	type container struct {
 		name  string
 		id    string
@@ -132,7 +135,9 @@ func TestContainerdRestart(t *testing.T) {
 				require.NoError(t, runtimeService.StopContainer(cid, 10))
 			}
 		}
-		if s.state == runtime.PodSandboxState_SANDBOX_NOTREADY {
+		if s.state == runtime.PodSandboxState_SANDBOX_NOTREADY && !SandboxHasPause(ctx, t, sid) {
+			StopSandboxOutsideCRI(ctx, t, sid)
+		} else if s.state == runtime.PodSandboxState_SANDBOX_NOTREADY {
 			cntr, err := containerdClient.LoadContainer(ctx, sid)
 			require.NoError(t, err)
 			task, err := cntr.Task(ctx, nil)

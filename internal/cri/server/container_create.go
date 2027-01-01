@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,8 +36,10 @@ import (
 	"github.com/opencontainers/selinux/go-selinux/label"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
+	apitypes "github.com/containerd/containerd/api/types"
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/internal/cri/annotations"
 	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
 	cio "github.com/containerd/containerd/v2/internal/cri/io"
@@ -153,6 +157,7 @@ func (c *criService) CreateContainer(ctx context.Context, r *runtime.CreateConta
 			podSandboxConfig:      sandboxConfig,
 			sandboxRuntimeHandler: sandbox.Metadata.RuntimeHandler,
 			sandboxPid:            sandboxPid,
+			sandboxAttachments:    sandbox.Attachments,
 			NetNSPath:             sandbox.NetNSPath,
 			containerName:         containerName,
 			containerdImage:       &containerdImage,
@@ -183,6 +188,10 @@ type createContainerRequest struct {
 	containerdImage       *containerd.Image
 	meta                  *containerstore.Metadata
 	start                 time.Time
+	// sandboxAttachments are the attachments returned by the sandbox
+	// controller on start. They are the source of the pod namespace paths and
+	// shared file mounts of a sandbox without a process.
+	sandboxAttachments *apitypes.SandboxAttachments
 }
 
 func (c *criService) createContainer(r *createContainerRequest) (_ string, retErr error) {
@@ -275,6 +284,7 @@ func (c *criService) createContainer(r *createContainerRequest) (_ string, retEr
 		volumeMounts,
 		ociRuntime,
 		runtimeHandler,
+		r.sandboxAttachments,
 	)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate container %q spec: %w", r.containerID, err)
@@ -303,8 +313,7 @@ func (c *criService) createContainer(r *createContainerRequest) (_ string, retEr
 		logger.WithField("spec", spec).Debugf("Container %q spec", r.containerID)
 	}
 
-	// Grab any platform specific snapshotter opts.
-	sOpts, err := snapshotterOpts(r.containerConfig)
+	sOpts, err := snapshotOpts(r.containerConfig)
 	if err != nil {
 		return "", err
 	}
@@ -592,6 +601,8 @@ func (c *criService) platformSpecOpts(
 			return nil, err
 		}
 		specOpts = append(specOpts, groupOpts...)
+		// After WithUser, which finds out who the user is.
+		specOpts = append(specOpts, aixDropCapabilities(config))
 	}
 
 	// Now grab the truly platform specific options (seccomp, apparmor etc. for linux
@@ -620,6 +631,7 @@ func (c *criService) buildContainerSpec(
 	extraMounts []*runtime.Mount,
 	ociRuntime criconfig.Runtime,
 	runtimeHandler *runtime.RuntimeHandler,
+	attachments *apitypes.SandboxAttachments,
 ) (_ *runtimespec.Spec, retErr error) {
 	var (
 		specOpts []oci.SpecOpts
@@ -636,12 +648,13 @@ func (c *criService) buildContainerSpec(
 	case isLinux:
 		// Generate container mounts.
 		// No mounts are passed for other platforms.
-		linuxMounts := c.linuxContainerMounts(sandboxID, config)
+		linuxMounts := c.linuxContainerMounts(config, attachments)
 
 		specOpts, err = c.buildLinuxSpec(
 			id,
 			sandboxID,
 			sandboxPid,
+			attachments,
 			containerName,
 			imageName,
 			config,
@@ -682,7 +695,7 @@ func (c *criService) buildContainerSpec(
 			config,
 			sandboxConfig,
 			imageConfig,
-			extraMounts,
+			append(c.linuxContainerMounts(config, attachments), extraMounts...),
 			ociRuntime,
 		)
 	default:
@@ -700,6 +713,7 @@ func (c *criService) buildLinuxSpec(
 	id string,
 	sandboxID string,
 	sandboxPid uint32,
+	attachments *apitypes.SandboxAttachments,
 	containerName string,
 	imageName string,
 	config *runtime.ContainerConfig,
@@ -782,16 +796,66 @@ func (c *criService) buildLinuxSpec(
 		}
 	}()
 
-	// cgroupns is used for hiding /sys/fs/cgroup from containers.
-	// For compatibility, cgroupns is not used when running in cgroup v1 mode or in privileged.
-	// https://github.com/containers/libpod/issues/4363
-	// https://github.com/kubernetes/enhancements/blob/0e409b47497e398b369c281074485c8de129694f/keps/sig-node/20191118-cgroups-v2.md#cgroup-namespace
-	if isUnifiedCgroupsMode() && !securityContext.GetPrivileged() {
+	cgroupnsMode, err := resolveCgroupnsMode(securityContext, isUnifiedCgroupsMode())
+	if err != nil {
+		return nil, err
+	}
+	switch cgroupnsMode {
+	case runtime.NamespaceMode_CONTAINER:
 		specOpts = append(specOpts, oci.WithLinuxNamespace(runtimespec.LinuxNamespace{Type: runtimespec.CgroupNamespace}))
+	case runtime.NamespaceMode_NODE:
+		// A writable cgroup filesystem in the node cgroupns would expose the
+		// node's entire cgroup hierarchy as writable to the container.
+		if !securityContext.GetPrivileged() {
+			if securityContext.GetCgroupMountMode() == runtime.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE {
+				return nil, errors.New("cgroup mount mode READ_WRITE cannot be used with cgroup namespace mode NODE for a non-privileged container")
+			}
+			if securityContext.GetCgroupMountMode() == runtime.CgroupMountMode_CGROUP_MOUNT_MODE_UNSPECIFIED && ociRuntime.CgroupWritable {
+				return nil, errors.New("cgroup_writable cannot be used with cgroup namespace mode NODE for a non-privileged container")
+			}
+		}
+		// When NODE is explicitly specified, remove the cgroupns that might be
+		// inherited from the base runtime spec.
+		// When CgroupnsOptions is nil, the base runtime spec is kept as is, for compatibility.
+		if securityContext.GetNamespaceOptions().GetCgroupnsOptions() != nil {
+			specOpts = append(specOpts, customopts.WithoutNamespace(runtimespec.CgroupNamespace))
+		}
+	}
+
+	usernsOpts := securityContext.GetNamespaceOptions().GetUsernsOptions()
+	usernsEnabled := usernsOpts != nil && usernsOpts.GetMode() == runtime.NamespaceMode_POD
+	hostNetwork := sandboxConfig.GetLinux().GetSecurityContext().GetNamespaceOptions().GetNetwork() == runtime.NamespaceMode_NODE
+	bindMountHostSysReadOnly := hostNetwork && usernsEnabled
+
+	mode := securityContext.GetCgroupMountMode()
+	var cgroupWritable bool
+	switch mode {
+	case runtime.CgroupMountMode_CGROUP_MOUNT_MODE_UNSPECIFIED:
+		cgroupWritable = ociRuntime.CgroupWritable
+	case runtime.CgroupMountMode_CGROUP_MOUNT_MODE_READ_ONLY:
+		if securityContext.GetPrivileged() {
+			return nil, errors.New("read-only cgroups are not supported for privileged containers")
+		}
+		cgroupWritable = false
+	case runtime.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE:
+		if err := c.checkWritableCgroupsSupported(); err != nil {
+			return nil, err
+		}
+		if bindMountHostSysReadOnly {
+			return nil, errors.New("writable cgroups are not supported for host-network containers in a user namespace")
+		}
+		cgroupWritable = true
+	default:
+		return nil, fmt.Errorf("unsupported cgroup mount mode %q", mode)
+	}
+	if mode != runtime.CgroupMountMode_CGROUP_MOUNT_MODE_UNSPECIFIED {
+		if dst, ok := coversCgroupMount(slices.Concat(config.GetMounts(), extraMounts)); ok {
+			return nil, fmt.Errorf("cgroup mount mode %s cannot be honored: the mount at %q covers /sys/fs/cgroup", mode, dst)
+		}
 	}
 
 	var ociSpecOpts oci.SpecOpts
-	if ociRuntime.CgroupWritable {
+	if cgroupWritable {
 		ociSpecOpts = customopts.WithMountsCgroupWritable(c.os, config, extraMounts, mountLabel, runtimeHandler)
 	} else {
 		ociSpecOpts = customopts.WithMounts(c.os, config, extraMounts, mountLabel, runtimeHandler)
@@ -918,16 +982,9 @@ func (c *criService) buildLinuxSpec(
 		return nil, fmt.Errorf("user namespace config for sandbox is different from container. Sandbox userns config: %v - Container userns config: %v", sandboxUsernsOpts, nsOpts.GetUsernsOptions())
 	}
 
-	// Determine if user namespace is enabled
-	var usernsEnabled bool
-	if nsOpts.GetUsernsOptions() != nil && nsOpts.GetUsernsOptions().GetMode() == runtime.NamespaceMode_POD {
-		usernsEnabled = true
-	}
-
 	// When using both host network and user namespace, we need to bind mount /sys
 	// instead of mounting sysfs, because mounting sysfs will fail with EPERM in this configuration.
-	sandboxNsOpts := sandboxConfig.GetLinux().GetSecurityContext().GetNamespaceOptions()
-	if sandboxNsOpts.GetNetwork() == runtime.NamespaceMode_NODE && usernsEnabled {
+	if bindMountHostSysReadOnly {
 		specOpts = append(specOpts, oci.WithoutMounts("/sys"))
 		// Add bind mount for /sys
 		specOpts = append(specOpts, oci.WithMounts([]runtimespec.Mount{
@@ -942,15 +999,48 @@ func (c *criService) buildLinuxSpec(
 
 	specOpts = append(specOpts,
 		customopts.WithOOMScoreAdj(config, c.config.RestrictOOMScoreAdj),
-		customopts.WithPodNamespaces(securityContext, sandboxPid, targetPid, uids, gids),
+		customopts.WithPodNamespacePaths(securityContext, sandboxConfig.GetLinux().GetSecurityContext().GetNamespaceOptions(), podNamespacePaths(sandboxPid, targetPid, attachments), uids, gids),
 		customopts.WithSupplementalGroups(supplementalGroups),
 	)
 	specOpts = append(
 		specOpts,
-		annotations.DefaultCRIAnnotations(sandboxID, containerName, imageName, sandboxConfig, false)...,
+		oci.WithAnnotations(annotations.DefaultCRIAnnotations(sandboxID, containerName, imageName, sandboxConfig, false)),
 	)
 
 	return specOpts, nil
+}
+
+func (c *criService) checkWritableCgroupsSupported() error {
+	if !isUnifiedCgroupsMode() {
+		return errors.New("writable cgroups are only supported on cgroup v2")
+	}
+	// CRIU can clear nsdelegate from /sys/fs/cgroup.
+	// See https://github.com/checkpoint-restore/criu/issues/3029.
+	if c.checkCriu() == nil {
+		return errors.New("writable cgroups cannot be used while CRIU support is enabled, set enable_criu to false")
+	}
+	mountInfo, err := c.os.LookupMount("/sys/fs/cgroup")
+	if err != nil {
+		return fmt.Errorf("failed to look up the cgroup mount: %w", err)
+	}
+	// nsdelegate makes the kernel treat the container's cgroup namespace as a
+	// delegation boundary. Processes in the container cannot write to the
+	// resource-control files of the namespace root (like memory.max).
+	if !slices.Contains(strings.Split(mountInfo.VFSOptions, ","), "nsdelegate") {
+		return errors.New("writable cgroups require /sys/fs/cgroup to be mounted with nsdelegate")
+	}
+	return nil
+}
+
+func coversCgroupMount(mounts []*runtime.Mount) (string, bool) {
+	coveringPaths := []string{"/", "/sys", "/sys/fs", "/sys/fs/cgroup"}
+	for _, m := range mounts {
+		dst := filepath.Clean(m.GetContainerPath())
+		if slices.Contains(coveringPaths, dst) {
+			return dst, true
+		}
+	}
+	return "", false
 }
 
 func (c *criService) buildWindowsSpec(
@@ -1043,7 +1133,7 @@ func (c *criService) buildWindowsSpec(
 
 	specOpts = append(specOpts, customopts.WithAnnotation(annotations.WindowsHostProcess, strconv.FormatBool(sandboxHpc)))
 	specOpts = append(specOpts,
-		annotations.DefaultCRIAnnotations(sandboxID, containerName, imageName, sandboxConfig, false)...,
+		oci.WithAnnotations(annotations.DefaultCRIAnnotations(sandboxID, containerName, imageName, sandboxConfig, false)),
 	)
 
 	if config.Windows != nil {
@@ -1098,15 +1188,61 @@ func (c *criService) buildDarwinSpec(
 	}
 
 	specOpts = append(specOpts,
-		annotations.DefaultCRIAnnotations(sandboxID, containerName, imageName, sandboxConfig, false)...,
+		oci.WithAnnotations(annotations.DefaultCRIAnnotations(sandboxID, containerName, imageName, sandboxConfig, false)),
 	)
 
 	return specOpts, nil
 }
 
-// linuxContainerMounts sets up necessary container system file mounts
-// including /dev/shm, /etc/hosts and /etc/resolv.conf.
-func (c *criService) linuxContainerMounts(sandboxID string, config *runtime.ContainerConfig) []*runtime.Mount {
+// podNamespacePaths resolves the namespaces a container joins.
+//
+// A sandbox that lists namespaces in its attachments holds the pod namespaces
+// itself. Only a namespace with SCOPE_SANDBOX has a path to join.
+// WithPodNamespacePaths turns a namespace without a path into the host
+// namespace when the pod asked for it and into an error otherwise.
+//
+// A sandbox that does not list namespaces is PID-backed (pause). Its process
+// is a member of every pod namespace, and the paths are derived from its pid.
+// A Sandbox API shim that reports neither a process nor namespaces also gets
+// pid-derived paths. VM-based shims ignore CRI-generated paths.
+func podNamespacePaths(sandboxPid, targetPid uint32, attachments *apitypes.SandboxAttachments) customopts.PodNamespacePaths {
+	namespaces := attachments.GetLinuxNamespaces()
+	if len(namespaces) == 0 {
+		return customopts.PodNamespacePathsFromPid(sandboxPid, targetPid)
+	}
+	var paths customopts.PodNamespacePaths
+	for _, ns := range namespaces {
+		var path string
+		if ns.GetScope() == apitypes.LinuxNamespace_SCOPE_SANDBOX {
+			path = ns.GetPath()
+		}
+		switch runtimespec.LinuxNamespaceType(ns.GetType()) {
+		case runtimespec.NetworkNamespace:
+			paths.Network = path
+		case runtimespec.IPCNamespace:
+			paths.IPC = path
+		case runtimespec.UTSNamespace:
+			paths.UTS = path
+		case runtimespec.PIDNamespace:
+			// With SCOPE_CONTAINER, each container gets a new PID namespace.
+			paths.PID = path
+			paths.PrivatePID = ns.GetScope() == apitypes.LinuxNamespace_SCOPE_CONTAINER
+		case runtimespec.UserNamespace:
+			paths.User = path
+		}
+	}
+	// A container targeting another container's PID namespace joins that
+	// container, not the sandbox.
+	if targetPid != sandboxPid {
+		paths.PID = customopts.GetPIDNamespace(targetPid)
+	}
+	return paths
+}
+
+// linuxContainerMounts returns the mounts that the sandbox supplies for each
+// container of the pod, such as /etc/hostname, /etc/hosts, /etc/resolv.conf
+// and /dev/shm. A mount of the container at the same target takes precedence.
+func (c *criService) linuxContainerMounts(config *runtime.ContainerConfig, attachments *apitypes.SandboxAttachments) []*runtime.Mount {
 	var mounts []*runtime.Mount
 	securityContext := config.GetLinux().GetSecurityContext()
 	var uidMappings, gidMappings []*runtime.IDMapping
@@ -1114,85 +1250,59 @@ func (c *criService) linuxContainerMounts(sandboxID string, config *runtime.Cont
 		uidMappings = usernsOpts.GetUids()
 		gidMappings = usernsOpts.GetGids()
 	}
+	hostIPC := securityContext.GetNamespaceOptions().GetIpc() == runtime.NamespaceMode_NODE
 
-	if !isInCRIMounts(etcHostname, config.GetMounts()) {
-		// /etc/hostname is added since 1.1.6, 1.2.4 and 1.3.
-		// For in-place upgrade, the old sandbox doesn't have the hostname file,
-		// do not mount this in that case.
-		// TODO(random-liu): Remove the check and always mount this when
-		// containerd 1.1 and 1.2 are deprecated.
-		hostpath := c.getSandboxHostname(sandboxID)
-		if _, err := c.os.Stat(hostpath); err == nil {
-			mounts = append(mounts, &runtime.Mount{
-				ContainerPath:  etcHostname,
-				HostPath:       hostpath,
-				Readonly:       securityContext.GetReadonlyRootfs(),
-				SelinuxRelabel: true,
-				UidMappings:    uidMappings,
-				GidMappings:    gidMappings,
-			})
+	for _, m := range attachments.GetMounts() {
+		target := path.Clean(m.GetTarget())
+		if m.GetType() != "bind" || !path.IsAbs(m.GetSource()) || !path.IsAbs(target) || isInCRIMounts(target, config.GetMounts()) {
+			continue
 		}
+		// A container in the IPC namespace of the node gets the /dev/shm of
+		// the node.
+		if target == devShm && hostIPC {
+			continue
+		}
+		podFile := slices.Contains([]string{etcHostname, etcHosts, resolvConfPath, devShm}, target)
+		// A sandbox may not have every pod shared file, and a missing bind
+		// source would be created as a directory.
+		if podFile {
+			if _, err := c.os.Stat(m.GetSource()); err != nil {
+				continue
+			}
+		}
+		mount := &runtime.Mount{
+			ContainerPath: target,
+			HostPath:      m.GetSource(),
+			Readonly:      securityContext.GetReadonlyRootfs(),
+		}
+		// The pod shared files belong to the pod: they get its SELinux label
+		// and its ID mappings. The sandbox owns the labels and the ownership
+		// of any other source.
+		if podFile {
+			mount.SelinuxRelabel = true
+			mount.UidMappings, mount.GidMappings = uidMappings, gidMappings
+		}
+		if target == devShm {
+			mount.Readonly = false
+			// XXX: tmpfs support for idmap mounts got merged in
+			// Linux 6.3.
+			// Our Ubuntu 22.04 CI runs with 5.15 kernels, so
+			// disabling idmap mounts for this case makes the CI
+			// happy (the other fs used support idmap mounts in 5.15
+			// kernels).
+			// We can enable this at a later stage, but as this
+			// tmpfs mount is exposed empty to the container (no
+			// prepopulated files) and using the hostIPC with userns
+			// is blocked by k8s, we can just avoid using the
+			// mappings and it should work fine.
+			mount.UidMappings, mount.GidMappings = nil, nil
+		}
+		mounts = append(mounts, mount)
 	}
 
-	if !isInCRIMounts(etcHosts, config.GetMounts()) {
-		hostpath := c.getSandboxHosts(sandboxID)
-		// /etc/hosts could be delegated to remote sandbox controller. That file isn't required to be existed
-		// in host side for some sandbox runtimes. Skip it if we don't need it.
-		if _, err := c.os.Stat(hostpath); err == nil {
-			mounts = append(mounts, &runtime.Mount{
-				ContainerPath:  etcHosts,
-				HostPath:       hostpath,
-				Readonly:       securityContext.GetReadonlyRootfs(),
-				SelinuxRelabel: true,
-				UidMappings:    uidMappings,
-				GidMappings:    gidMappings,
-			})
-		}
-	}
-
-	// Mount sandbox resolv.config.
-	// TODO: Need to figure out whether we should always mount it as read-only
-	if !isInCRIMounts(resolvConfPath, config.GetMounts()) {
-		hostpath := c.getResolvPath(sandboxID)
-		// The ownership of /etc/resolv.conf could be delegated to remote sandbox controller. That file isn't
-		// required to be existed in host side for some sandbox runtimes. Skip it if we don't need it.
-		if _, err := c.os.Stat(hostpath); err == nil {
-			mounts = append(mounts, &runtime.Mount{
-				ContainerPath:  resolvConfPath,
-				HostPath:       hostpath,
-				Readonly:       securityContext.GetReadonlyRootfs(),
-				SelinuxRelabel: true,
-				UidMappings:    uidMappings,
-				GidMappings:    gidMappings,
-			})
-		}
-	}
-
-	if !isInCRIMounts(devShm, config.GetMounts()) {
-		sandboxDevShm := c.getSandboxDevShm(sandboxID)
-		if securityContext.GetNamespaceOptions().GetIpc() == runtime.NamespaceMode_NODE {
-			sandboxDevShm = devShm
-		}
-		// The ownership of /dev/shm could be delegated to remote sandbox controller. That file isn't required
-		// to be existed in host side for some sandbox runtimes. Skip it if we don't need it.
-		if _, err := c.os.Stat(sandboxDevShm); err == nil {
-			mounts = append(mounts, &runtime.Mount{
-				ContainerPath:  devShm,
-				HostPath:       sandboxDevShm,
-				Readonly:       false,
-				SelinuxRelabel: sandboxDevShm != devShm,
-				// XXX: tmpfs support for idmap mounts got merged in
-				// Linux 6.3.
-				// Our Ubuntu 22.04 CI runs with 5.15 kernels, so
-				// disabling idmap mounts for this case makes the CI
-				// happy (the other fs used support idmap mounts in 5.15
-				// kernels).
-				// We can enable this at a later stage, but as this
-				// tmpfs mount is exposed empty to the container (no
-				// prepopulated files) and using the hostIPC with userns
-				// is blocked by k8s, we can just avoid using the
-				// mappings and it should work fine.
-			})
+	if hostIPC && !isInCRIMounts(devShm, config.GetMounts()) {
+		if _, err := c.os.Stat(devShm); err == nil {
+			mounts = append(mounts, &runtime.Mount{ContainerPath: devShm, HostPath: devShm})
 		}
 	}
 	return mounts
@@ -1209,4 +1319,70 @@ func (c *criService) runtimeInfo(ctx context.Context, id string) (string, typeur
 	}
 
 	return "", nil, err
+}
+
+// resolveCgroupnsMode returns the cgroup namespace mode for a container.
+//
+// When CgroupnsOptions is not specified, cgroupns is used only for
+// non-privileged containers on cgroup v2 hosts, for compatibility.
+// cgroupns is used for hiding /sys/fs/cgroup from containers.
+// https://github.com/containers/libpod/issues/4363
+// https://github.com/kubernetes/enhancements/blob/0e409b47497e398b369c281074485c8de129694f/keps/sig-node/20191118-cgroups-v2.md#cgroup-namespace
+//
+// When CgroupnsOptions is specified, its mode is used as is (KEP-5714).
+// Only CONTAINER and NODE are supported.
+// NODE cannot be used with user namespaces, consistently with kube-apiserver,
+// which rejects `hostCgroupNamespace: true` when `hostUsers` is false.
+// https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/5714-cgroupns/README.md
+func resolveCgroupnsMode(securityContext *runtime.LinuxContainerSecurityContext, unifiedCgroups bool) (runtime.NamespaceMode, error) {
+	nsOpts := securityContext.GetNamespaceOptions()
+	cgroupnsOpts := nsOpts.GetCgroupnsOptions()
+	if cgroupnsOpts == nil {
+		if unifiedCgroups && !securityContext.GetPrivileged() {
+			return runtime.NamespaceMode_CONTAINER, nil
+		}
+		return runtime.NamespaceMode_NODE, nil
+	}
+	switch mode := cgroupnsOpts.GetMode(); mode {
+	case runtime.NamespaceMode_CONTAINER:
+		return mode, nil
+	case runtime.NamespaceMode_NODE:
+		// Note that the zero value of NamespaceMode is POD, while a nil UsernsOptions means NODE.
+		if usernsOpts := nsOpts.GetUsernsOptions(); usernsOpts != nil && usernsOpts.GetMode() == runtime.NamespaceMode_POD {
+			return 0, errors.New("cgroup namespace mode NODE cannot be used with user namespaces")
+		}
+		return mode, nil
+	default:
+		return 0, fmt.Errorf("unsupported cgroup namespace mode: %s", mode)
+	}
+}
+
+// snapshotOpts returns the options for the container's rootfs snapshot: the
+// writable layer size requested through the container annotations, followed
+// by any platform specific options.
+//
+// On Linux an annotation is the only way to size a container's rootfs: the
+// CRI API has no equivalent of the Windows-only
+// WindowsContainerResources.rootfs_size_in_bytes, which snapshotterOpts
+// translates into a snapshot label on Windows.
+//
+// Only containerd.io/snapshot/max-size is taken, rather than every
+// containerd.io/snapshot/ annotation. Other labels under that prefix are
+// managed by containerd itself: the user namespace ID mappings, for one, are
+// set by snapshotterOpts only when a user namespace is requested, so an
+// inherited mapping label would otherwise reach the snapshotter unchallenged
+// for a container that has none.
+func snapshotOpts(config *runtime.ContainerConfig) ([]snapshots.Opt, error) {
+	var opts []snapshots.Opt
+	if size, ok := config.GetAnnotations()[snapshots.LabelSnapshotMaxSize]; ok {
+		opts = append(opts, snapshots.WithLabels(map[string]string{
+			snapshots.LabelSnapshotMaxSize: size,
+		}))
+	}
+
+	extraOpts, err := snapshotterOpts(config)
+	if err != nil {
+		return nil, err
+	}
+	return append(opts, extraOpts...), nil
 }

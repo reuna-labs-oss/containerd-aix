@@ -19,7 +19,6 @@
 package wpar
 
 import (
-	"os"
 	"os/exec"
 	"syscall"
 )
@@ -30,9 +29,4 @@ func setSysProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true,
 	}
-}
-
-// syscallSignal converts a uint32 signal number to os.Signal.
-func syscallSignal(sig uint32) os.Signal {
-	return syscall.Signal(sig)
 }

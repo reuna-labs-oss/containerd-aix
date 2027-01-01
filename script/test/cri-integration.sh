@@ -29,6 +29,8 @@ ROOT="$(pwd)"
 
 # FOCUS focuses the test to run.
 FOCUS=${FOCUS:-""}
+# SKIP leaves out the tests matching the pattern.
+SKIP=${SKIP:-""}
 # REPORT_DIR is the directory to store test logs.
 if [ $IS_WINDOWS -eq 0 ]; then
   REPORT_DIR=${REPORT_DIR:-"/tmp/test-integration"}
@@ -37,6 +39,14 @@ else
 fi
 # RUNTIME is the runtime handler to use in the test.
 RUNTIME=${RUNTIME:-""}
+# RUNTIME_TYPE is the OCI runtime type for the default handler (e.g. io.containerd.runsc.v1).
+# Passed to --runtime-type so that runtimeHandlerIsRunsc() detects runsc regardless of handler name.
+RUNTIME_TYPE=${RUNTIME_TYPE:-""}
+# SANDBOX_SHIM is the shim for the tests that start their own containerd.
+SANDBOX_SHIM=""
+if [ "${SANDBOXER}" = "shim" ]; then
+  SANDBOX_SHIM="${CONTAINERD_RUNTIME_PATH}"
+fi
 
 mkdir -p "${REPORT_DIR}"
 test_setup "${REPORT_DIR}"
@@ -52,9 +62,11 @@ if [ -n "${RUNC_FLAVOR:-}" ]; then
 fi
 CMD+="${PWD}/bin/cri-integration.test${EXE_SUFFIX}"
 
-${CMD} --test.run="${FOCUS}" --test.v \
+${CMD} --test.run="${FOCUS}" --test.skip="${SKIP}" --test.v \
   --cri-endpoint="${CONTAINERD_SOCK}" \
   --runtime-handler="${RUNTIME}" \
+  --runtime-type="${RUNTIME_TYPE}" \
+  --sandbox-shim="${SANDBOX_SHIM}" \
   --containerd-bin="${CONTAINERD_BIN}" \
   --build-dir="${ROOT}/bin" \
   --image-list="${TEST_IMAGE_LIST:-}" "@" && test_exit_code=$? || test_exit_code=$?
@@ -64,8 +76,11 @@ if [[ "$test_exit_code" -ne 0 ]]; then
     mkdir -p "$GITHUB_WORKSPACE/report"
     mv "$REPORT_DIR/containerd.log" "$GITHUB_WORKSPACE/report"
 
+    # The whole log can be too large for GitHub to show, and the workflow
+    # uploads report/ anyway.
     echo ::group::containerd logs
-    cat "$GITHUB_WORKSPACE/report/containerd.log"
+    echo "Last 200 lines. See report/containerd.log in the job's artifact for the rest."
+    tail -n 200 "$GITHUB_WORKSPACE/report/containerd.log"
     echo ::endgroup::
   else
     cat "$REPORT_DIR/containerd.log"

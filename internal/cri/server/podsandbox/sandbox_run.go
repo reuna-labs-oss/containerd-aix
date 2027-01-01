@@ -28,7 +28,6 @@ import (
 	"github.com/containerd/nri"
 	v1 "github.com/containerd/nri/types/v1"
 	"github.com/containerd/typeurl/v2"
-	"github.com/opencontainers/selinux/go-selinux"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/sandbox"
@@ -44,11 +43,6 @@ import (
 	"github.com/containerd/errdefs"
 	dockerref "github.com/distribution/reference"
 )
-
-func init() {
-	typeurl.Register(&sandboxstore.Metadata{},
-		"github.com/containerd/cri/pkg/store/sandbox", "Metadata")
-}
 
 type CleanupErr struct {
 	error
@@ -138,7 +132,7 @@ func (c *Controller) Start(ctx context.Context, id string) (cin sandbox.Controll
 	// NOTE: sandboxContainerSpec SHOULD NOT have side
 	// effect, e.g. accessing/creating files, so that we can test
 	// it safely.
-	spec, err := c.sandboxContainerSpec(id, config, &imageSpec.Config, metadata.NetNSPath, ociRuntime.PodAnnotations)
+	spec, err := c.sandboxContainerSpec(id, config, &imageSpec.Config, metadata.NetNSPath, metadata.ProcessLabel, ociRuntime.PodAnnotations)
 	if err != nil {
 		return cin, fmt.Errorf("failed to generate sandbox container spec: %w", err)
 	}
@@ -150,14 +144,6 @@ func (c *Controller) Start(ctx context.Context, id string) (cin sandbox.Controll
 			"spec":         spec,
 		}).Debug("sandbox container spec")
 	}
-
-	metadata.ProcessLabel = spec.Process.SelinuxLabel
-	defer func() {
-		if retErr != nil {
-			selinux.ReleaseLabel(metadata.ProcessLabel)
-		}
-	}()
-	labels["selinux_label"] = metadata.ProcessLabel
 
 	// handle any KVM based runtime
 	if err := modifyProcessLabel(ociRuntime.Type, spec); err != nil {
@@ -317,6 +303,7 @@ func (c *Controller) Start(ctx context.Context, id string) (cin sandbox.Controll
 	maps.Copy(labels, sandboxLabels)
 
 	cin.Labels = labels
+	cin.Attachments = c.sandboxAttachments(id, config)
 
 	spec, err = task.Spec(ctx)
 	if err != nil {
@@ -340,7 +327,7 @@ func (c *Controller) Start(ctx context.Context, id string) (cin sandbox.Controll
 
 func (c *Controller) Create(_ctx context.Context, info sandbox.Sandbox, opts ...sandbox.CreateOpt) error {
 	metadata := sandboxstore.Metadata{}
-	if err := info.GetExtension(MetadataKey, &metadata); err != nil {
+	if err := info.GetExtension(sandboxstore.MetadataKey, &metadata); err != nil {
 		return fmt.Errorf("failed to get sandbox %q metadata: %w", info.ID, err)
 	}
 	podSandbox := types.NewPodSandbox(info.ID, sandboxstore.Status{State: sandboxstore.StateUnknown})

@@ -18,11 +18,14 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
+	"slices"
 
 	"google.golang.org/grpc"
 
 	api "github.com/containerd/containerd/api/services/sandbox/v1"
 	"github.com/containerd/containerd/api/types"
+	"github.com/containerd/errdefs"
 	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
 	"github.com/containerd/plugin"
@@ -64,6 +67,10 @@ func (s *sandboxService) Register(server *grpc.Server) error {
 
 func (s *sandboxService) Create(ctx context.Context, req *api.StoreCreateRequest) (*api.StoreCreateResponse, error) {
 	log.G(ctx).WithField("req", req).Debug("create sandbox")
+	if req.GetSandbox() == nil {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox must be set: %w", errdefs.ErrInvalidArgument))
+	}
+
 	sb, err := s.store.Create(ctx, sandbox.FromProto(req.Sandbox))
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
@@ -74,6 +81,15 @@ func (s *sandboxService) Create(ctx context.Context, req *api.StoreCreateRequest
 
 func (s *sandboxService) Update(ctx context.Context, req *api.StoreUpdateRequest) (*api.StoreUpdateResponse, error) {
 	log.G(ctx).WithField("req", req).Debug("update sandbox")
+	if req.GetSandbox() == nil {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox must be set: %w", errdefs.ErrInvalidArgument))
+	}
+
+	// The attachments are not part of the sandbox a client sends, so an
+	// update of them would only remove what is stored.
+	if slices.Contains(req.Fields, "attachments") {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("cannot update %q field on sandbox %q: %w", "attachments", req.GetSandbox().GetSandboxID(), errdefs.ErrInvalidArgument))
+	}
 
 	sb, err := s.store.Update(ctx, sandbox.FromProto(req.Sandbox), req.Fields...)
 	if err != nil {

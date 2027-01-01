@@ -70,5 +70,11 @@ func init() {
 }
 
 func main() {
-	shim.RunShim(context.Background(), wpar.NewManager(wpar.RuntimeName))
+	shim.RunShim(context.Background(), wpar.NewManager(wpar.RuntimeName), func(c *shim.Config) {
+		// The shim runs every command, clogin included, through os/exec and
+		// waits for it there. The framework's reaper waits for any child, so it
+		// would race with that and could take the exit status away.
+		c.NoReaper = true
+		c.NoSubreaper = true
+	})
 }

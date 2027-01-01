@@ -28,14 +28,18 @@ import (
 	v1 "github.com/containerd/cgroups/v3/cgroup1/stats"
 	v2 "github.com/containerd/cgroups/v3/cgroup2/stats"
 	"github.com/containerd/containerd/api/types"
+	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/containerd/typeurl/v2"
+	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/anypb"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	containerstore "github.com/containerd/containerd/v2/internal/cri/store/container"
 	sandboxstore "github.com/containerd/containerd/v2/internal/cri/store/sandbox"
+	snapshotstore "github.com/containerd/containerd/v2/internal/cri/store/snapshot"
 	"github.com/containerd/containerd/v2/pkg/protobuf"
 )
 
@@ -199,6 +203,17 @@ func TestGetAvailableBytes(t *testing.T) {
 			workingSetBytes: 500,
 			expected:        5000 - 500,
 		},
+		{
+			desc: "over the limit",
+			memory: &v1.MemoryStat{
+				Usage: &v1.MemoryEntry{
+					Limit: 5000,
+					Usage: 6000,
+				},
+			},
+			workingSetBytes: 6000,
+			expected:        0,
+		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
 			got := getAvailableBytes(test.memory, test.workingSetBytes)
@@ -231,6 +246,15 @@ func TestGetAvailableBytesV2(t *testing.T) {
 			},
 			workingSetBytes: 500,
 			expected:        5000 - 500,
+		},
+		{
+			desc: "over the limit",
+			memory: &v2.MemoryStat{
+				UsageLimit: 5000,
+				Usage:      6000,
+			},
+			workingSetBytes: 6000,
+			expected:        0,
 		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
@@ -486,6 +510,45 @@ func TestListContainerStats(t *testing.T) {
 
 }
 
+// noShimSandboxService is a sandbox service whose shims have exited.
+type noShimSandboxService struct {
+	fakeSandboxService
+}
+
+func (*noShimSandboxService) SandboxPlatform(context.Context, string, string) (imagespec.Platform, error) {
+	return imagespec.Platform{}, errdefs.ErrNotFound
+}
+
+// usedSnapshotService is an image service whose snapshots all have the same usage.
+type usedSnapshotService struct {
+	fakeImageService
+}
+
+func (*usedSnapshotService) GetSnapshot(string, string) (snapshotstore.Snapshot, error) {
+	return snapshotstore.Snapshot{Size: 4096, Inodes: 2}, nil
+}
+
+func TestListContainerStatsWithoutShim(t *testing.T) {
+	c := newTestCRIService()
+	c.ImageService = &usedSnapshotService{}
+	c.sandboxService = &noShimSandboxService{}
+	require.NoError(t, c.sandboxStore.Add(sandboxstore.Sandbox{
+		Metadata: sandboxstore.Metadata{ID: "s1"},
+	}))
+	cntr := containerstore.Container{
+		Metadata: containerstore.Metadata{ID: "c1", SandboxID: "s1"},
+	}
+
+	css, err := c.toContainerStats(t.Context(), nil, []containerstore.Container{cntr})
+	require.NoError(t, err)
+	require.Len(t, css, 1)
+	assert.Equal(t, "c1", css[0].stats.GetAttributes().GetId())
+	assert.EqualValues(t, 4096, css[0].stats.GetWritableLayer().GetUsedBytes().GetValue())
+	assert.EqualValues(t, 2, css[0].stats.GetWritableLayer().GetInodesUsed().GetValue())
+	assert.Nil(t, css[0].stats.GetCpu())
+	assert.Nil(t, css[0].stats.GetMemory())
+}
+
 func platformBasedMetricsData(t *testing.T) *anypb.Any {
 	var data *anypb.Any
 	var err error
@@ -502,6 +565,8 @@ func platformBasedMetricsData(t *testing.T) *anypb.Any {
 			}}})
 	case "linux":
 		data, err = typeurl.MarshalAnyToProto(&v2.Metrics{CPU: &v2.CPUStat{UsageUsec: 100}})
+	case "aix":
+		data, err = typeurl.MarshalAnyToProto(&v1.Metrics{CPU: &v1.CPUStat{Usage: &v1.CPUUsage{Total: 100000}}})
 	default:
 		t.Fail()
 	}

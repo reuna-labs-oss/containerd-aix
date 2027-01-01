@@ -396,7 +396,8 @@ func WithImageConfigArgs(image Image, args []string) SpecOpts {
 
 		appendOSMounts(s, ociimage.OS)
 		setProcess(s)
-		if s.Linux != nil {
+		// An AIX spec has no platform section of its own.
+		if s.Linux != nil || (s.Windows == nil && ociimage.OS == "aix") {
 			defaults := config.Env
 			if len(defaults) == 0 {
 				defaults = defaultUnixEnv
@@ -815,7 +816,8 @@ func WithUsername(username string) SpecOpts {
 		defer ensureAdditionalGids(s)
 		setProcess(s)
 		s.Process.User.AdditionalGids = nil
-		if s.Linux != nil {
+		// An AIX spec has no platform section of its own.
+		if s.Linux != nil || (s.Windows == nil && runtime.GOOS == "aix") {
 			setUser := func(root fs.FS) error {
 				usr, err := UserFromFS(root, func(u user.User) bool {
 					return u.Name == username

@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
@@ -131,11 +132,16 @@ func (m *Manager) Start(ctx context.Context, params *bootapi.BootstrapParams) (*
 	// binary detects that it was started without "start"/"delete" and enters
 	// server mode, reading the ttrpc socket from ExtraFiles[0] (fd 3).
 	id := params.GetInstanceID()
-	cmd := exec.Command(shimBin,
+	args := []string{
 		"-namespace", ns,
 		"-id", id,
 		"-address", params.GetContainerdGrpcAddress(),
-	)
+	}
+	// More verbose than INFO: containerd itself logs at debug or trace level.
+	if params.GetLogLevel() < bootapi.LogLevel_LOG_LEVEL_INFO {
+		args = append(args, "-debug")
+	}
+	cmd := exec.Command(shimBin, args...)
 	// The shim server must start in the bundle directory. pkg/shim opens the
 	// "log" FIFO relative to its working directory (shim.go: fifo.OpenFifo
 	// opens "log" without an absolute path). containerd sets cwd to the bundle
@@ -153,8 +159,9 @@ func (m *Manager) Start(ctx context.Context, params *bootapi.BootstrapParams) (*
 	// "start" binary prints on stdout+stderr as the bootstrap result
 	// (core/runtime/v2/binary.go CombinedOutput), so any shim server output
 	// before it detaches would corrupt the address string containerd tries to
-	// dial. Redirect to a log file instead.
-	shimLogPath := socketDir + "/" + id + "-shim.log"
+	// dial. Redirect to a log file instead, in the bundle so that it is removed
+	// with it.
+	shimLogPath := filepath.Join(cwd, "shim-stderr.log")
 	shimLog, err := os.OpenFile(shimLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		// Fall back to /dev/null rather than inheriting start-process stderr.
@@ -197,22 +204,38 @@ func (m *Manager) Start(ctx context.Context, params *bootapi.BootstrapParams) (*
 	}, nil
 }
 
-// Stop cleans up after a shim by running stopwpar+rmwpar directly.
+// Stop cleans up after a shim that died: containerd runs "shim delete" when it
+// has lost the connection. Nothing watches the container any more, so its
+// processes are killed, and then its mounts, WPAR and directories are removed.
 //
-// We do NOT re-exec the shim binary with "delete" — that caused the same
-// fork-bomb pattern as Start. Instead we run the WPAR teardown commands
-// directly from cwd "/" so they survive bundle directory deletion (issue 16).
+// The teardown commands run directly, not by a shim started with "delete",
+// which would call Stop again.
 func (m *Manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
-	name := wparName(id)
-
-	// Run all WPAR teardown from "/" to avoid inheriting a deleted cwd.
-	// rmwpar -F stops and destroys the WPAR in one step. If the WPAR is
-	// already gone that is fine — ignore NotFound-style errors.
-	if err := runCmdDetached(ctx, "rmwpar", "-F", name); err != nil {
-		log.G(ctx).WithError(err).Warn("wpar: rmwpar during Stop; WPAR may already be gone")
+	// containerd runs this in the bundle directory, and with -bundle.
+	bundle, err := os.Getwd()
+	if err != nil {
+		return shim.StopStatus{}, err
+	}
+	if opts, ok := ctx.Value(shim.OptsKey{}).(shim.Opts); ok && opts.BundlePath != "" {
+		bundle = opts.BundlePath
 	}
 
-	return shim.StopStatus{ExitedAt: time.Now()}, nil
+	// How the container ended is unknown, and it did not end well.
+	status := shim.StopStatus{ExitStatus: 128 + sigKILL, ExitedAt: time.Now()}
+
+	pid, found, err := cleanupDeadHostTask(ctx, id, bundle)
+	if found || err != nil {
+		status.Pid = int(pid)
+		return status, err
+	}
+	sf, found, err := cleanupDeadWPAR(ctx, bundle)
+	if found {
+		status.Pid = int(sf.Pid)
+		if !sf.ExitedAt.IsZero() {
+			status.ExitStatus, status.ExitedAt = int(sf.ExitCode), sf.ExitedAt
+		}
+	}
+	return status, err
 }
 
 // waitForSocket polls the socket address until it accepts connections or the
@@ -247,7 +270,7 @@ func runCmdDetached(ctx context.Context, name string, args ...string) error {
 	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	log.G(ctx).WithField("cmd", append([]string{name}, args...)).Debug("wpar: running teardown command")
-	cmd := exec.CommandContext(bgCtx, name, args...)
+	cmd := localNames(exec.CommandContext(bgCtx, name, args...))
 	cmd.Dir = "/"
 	setSysProcAttr(cmd)
 	out, err := cmd.CombinedOutput()

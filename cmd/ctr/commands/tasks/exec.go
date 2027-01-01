@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"sync"
 
 	"github.com/containerd/console"
 	containerd "github.com/containerd/containerd/v2/client"
@@ -157,9 +158,9 @@ var execCommand = &cli.Command{
 		if err != nil {
 			return err
 		}
-		stdinC.closer = func() {
+		stdinC.setCloser(func() {
 			process.CloseIO(ctx, containerd.WithStdinCloser)
-		}
+		})
 		// if detach, we should not call this defer
 		if !detach {
 			defer process.Delete(ctx)
@@ -198,16 +199,35 @@ var execCommand = &cli.Command{
 	},
 }
 
+// stdinCloser calls closer at the end of stdin.
 type stdinCloser struct {
-	stdin  *os.File
+	stdin *os.File
+
+	mu     sync.Mutex
+	eof    bool
 	closer func()
+}
+
+// setCloser sets closer once the process exists. stdin may have ended before.
+func (s *stdinCloser) setCloser(closer func()) {
+	s.mu.Lock()
+	s.closer = closer
+	eof := s.eof
+	s.mu.Unlock()
+	if eof {
+		closer()
+	}
 }
 
 func (s *stdinCloser) Read(p []byte) (int, error) {
 	n, err := s.stdin.Read(p)
 	if err == io.EOF {
-		if s.closer != nil {
-			s.closer()
+		s.mu.Lock()
+		s.eof = true
+		closer := s.closer
+		s.mu.Unlock()
+		if closer != nil {
+			closer()
 		}
 	}
 	return n, err

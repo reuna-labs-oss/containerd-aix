@@ -33,6 +33,7 @@ import (
 	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
 	"github.com/containerd/ttrpc"
+	"github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -51,8 +52,16 @@ type task interface {
 	Pid() uint32
 	CurrentState() State
 	ExitStatus() (uint32, time.Time)
+	Start(ctx context.Context, publisher shim.Publisher, pubCtx context.Context) error
 	Kill(ctx context.Context, signal uint32, all bool) error
 	Delete(ctx context.Context) error
+	// Exec prepares another process, which Execs then holds.
+	Exec(execID string, proc *specs.Process, io stdio) error
+	Execs() *execSet
+	// CloseStdin says that nobody will write to the stdin FIFO any more.
+	CloseStdin()
+	Pids() ([]int, error)
+	Usage() (containerUsage, error)
 	Wait() <-chan struct{}
 	releaseWaiters()
 	BundlePath() string
@@ -69,6 +78,13 @@ type Service struct {
 	mu sync.Mutex
 	// tasks maps task ID → task.
 	tasks map[string]task
+	// teardowns maps the ID of a deleted task to a channel that is closed when
+	// its WPAR has been removed, which outlives the Delete call.
+	teardowns map[string]<-chan struct{}
+	// creating counts the running Create calls, whose tasks are not in tasks
+	// yet. wantExit records a Shutdown call that came during one.
+	creating int
+	wantExit bool
 
 	publisher shim.Publisher
 	sd        shutdown.Service
@@ -80,6 +96,7 @@ type Service struct {
 func NewService(ctx context.Context, publisher shim.Publisher, sd shutdown.Service) (*Service, error) {
 	s := &Service{
 		tasks:     make(map[string]task),
+		teardowns: make(map[string]<-chan struct{}),
 		publisher: publisher,
 		sd:        sd,
 		context:   ctx,
@@ -103,6 +120,20 @@ func (s *Service) RegisterTTRPC(server *ttrpc.Server) error {
 func (s *Service) Create(ctx context.Context, r *shimapi.CreateTaskRequest) (_ *shimapi.CreateTaskResponse, err error) {
 	log.G(ctx).WithField("id", r.ID).WithField("bundle", r.Bundle).Debug("wpar: Create")
 
+	s.mu.Lock()
+	s.creating++
+	s.wantExit = false
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.creating--
+		exit := s.wantExit && s.idle()
+		s.mu.Unlock()
+		if exit {
+			s.exitWhenIdle()
+		}
+	}()
+
 	// The mode comes from the runtime handler's configuration, never from
 	// the container's spec or annotations.
 	cfg, err := LoadRuntimeConfig(r.Options)
@@ -110,34 +141,38 @@ func (s *Service) Create(ctx context.Context, r *shimapi.CreateTaskRequest) (_ *
 		return nil, errgrpc.ToGRPC(fmt.Errorf("%w: %w", errdefs.ErrInvalidArgument, err))
 	}
 
-	// Validate a host-mode spec before touching the filesystem.
-	var plan *HostPlan
+	// Validate the spec before touching the filesystem.
+	if r.Terminal {
+		return nil, errgrpc.ToGRPC(asInvalid(refuse("terminal")))
+	}
+	if r.Checkpoint != "" {
+		return nil, errgrpc.ToGRPC(asInvalid(refuse("restoring a checkpoint")))
+	}
+	spec, err := readSpec(r.Bundle)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	var (
+		hostPlan *HostPlan
+		wparPlan *WPARPlan
+	)
 	if cfg.Mode == ModeHost {
-		if r.Terminal {
-			return nil, errgrpc.ToGRPC(fmt.Errorf("%w: terminal: %w", errdefs.ErrInvalidArgument, ErrHostUnsupported))
-		}
-		spec, err := readSpec(r.Bundle)
-		if err != nil {
-			return nil, errgrpc.ToGRPC(err)
-		}
 		hostname, err := os.Hostname()
 		if err != nil {
 			return nil, errgrpc.ToGRPC(fmt.Errorf("hostname: %w", err))
 		}
-		if plan, err = PlanHost(spec, cfg, hostname); err != nil {
-			if errors.Is(err, ErrHostUnsupported) {
-				err = fmt.Errorf("%w: %w", errdefs.ErrInvalidArgument, err)
-			}
-			return nil, errgrpc.ToGRPC(err)
-		}
-	} else {
-		spec, err := readSpec(r.Bundle)
+		hostPlan, err = PlanHost(spec, cfg, hostname)
 		if err != nil {
-			return nil, errgrpc.ToGRPC(err)
+			return nil, errgrpc.ToGRPC(asInvalid(err))
 		}
-		if err := CheckPrivilegeRequest(spec, cfg); err != nil {
-			return nil, errgrpc.ToGRPC(fmt.Errorf("%w: %w", errdefs.ErrInvalidArgument, err))
-		}
+	} else if wparPlan, err = PlanWPAR(spec, cfg); err != nil {
+		return nil, errgrpc.ToGRPC(asInvalid(err))
+	}
+
+	// A task that reuses the ID gets the same WPAR name: let the removal of the
+	// old WPAR finish first.
+	if err := s.waitTeardown(ctx, r.ID); err != nil {
+		return nil, errgrpc.ToGRPC(err)
 	}
 
 	rootdir := bundleRootfs(r.Bundle)
@@ -163,30 +198,20 @@ func (s *Service) Create(ctx context.Context, r *shimapi.CreateTaskRequest) (_ *
 		}
 	}
 
+	io := newStdio(r.Stdin, r.Stdout, r.Stderr)
 	var t task
-	switch cfg.Mode {
-	case ModeHost:
-		h := newHostTask(r.ID, r.Bundle, rootdir, cfg, plan)
-		h.stdoutFIFO = r.Stdout
-		h.stderrFIFO = r.Stderr
-		if err := h.Create(ctx); err != nil {
-			_ = mount.UnmountRecursive(rootdir, 0)
-			return nil, errgrpc.ToGRPC(err)
-		}
-		t = h
-	default:
-		w := NewWPAR(r.ID, r.Bundle, rootdir)
-		// Store the FIFO paths from the request; they are consumed in Start.
-		// (StartRequest has no Stdout/Stderr fields — only CreateTaskRequest does.)
-		w.stdoutFIFO = r.Stdout
-		w.stderrFIFO = r.Stderr
-
-		if err := w.Create(ctx); err != nil {
-			// Best-effort unmount on failure.
-			_ = mount.UnmountRecursive(rootdir, 0)
-			return nil, errgrpc.ToGRPC(err)
-		}
-		t = w
+	if cfg.Mode == ModeHost {
+		h := newHostTask(r.ID, r.Bundle, rootdir, cfg, hostPlan)
+		h.stdio = io
+		err, t = h.Create(ctx), h
+	} else {
+		w := NewWPAR(r.ID, r.Bundle, rootdir, wparPlan)
+		w.stdio = io
+		err, t = w.Create(ctx), w
+	}
+	if err != nil {
+		_ = mount.UnmountRecursive(rootdir, 0)
+		return nil, errgrpc.ToGRPC(asInvalid(err))
 	}
 
 	s.mu.Lock()
@@ -196,58 +221,41 @@ func (s *Service) Create(ctx context.Context, r *shimapi.CreateTaskRequest) (_ *
 	return &shimapi.CreateTaskResponse{Pid: t.Pid()}, nil
 }
 
-// Start activates a previously created WPAR and runs the container process.
+// asInvalid marks the refusal of a spec as the caller's error.
+func asInvalid(err error) error {
+	if errors.Is(err, ErrUnsupported) || errors.Is(err, ErrPrivilegeNotGranted) {
+		// Not two %w: errgrpc would send the text of every error in the tree.
+		return fmt.Errorf("%w: %s", errdefs.ErrInvalidArgument, err)
+	}
+	return err
+}
+
+// Start runs the container process, or an additional one prepared by Exec.
 func (s *Service) Start(ctx context.Context, r *shimapi.StartRequest) (*shimapi.StartResponse, error) {
-	log.G(ctx).WithField("id", r.ID).Debug("wpar: Start")
+	log.G(ctx).WithField("id", r.ID).WithField("exec_id", r.ExecID).Debug("wpar: Start")
 
 	t, err := s.get(r.ID)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
-	if h, ok := t.(*hostTask); ok {
-		if err := h.Start(ctx, s.publisher, s.context); err != nil {
+	if r.ExecID != "" {
+		p, err := t.Execs().get(r.ExecID)
+		if err != nil {
 			return nil, errgrpc.ToGRPC(err)
 		}
-		return &shimapi.StartResponse{Pid: h.Pid()}, nil
+		if t.CurrentState() != StateActive {
+			return nil, errgrpc.ToGRPC(fmt.Errorf("container %q is not running: %w", r.ID, errdefs.ErrFailedPrecondition))
+		}
+		if err := p.start(s.publisher, s.context); err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		pid, _, _ := p.status()
+		return &shimapi.StartResponse{Pid: pid}, nil
 	}
-	w := t.(*WPAR)
-
-	// Extract the OCI spec (args, env, cwd) from config.json.
-	specArgs, specEnv, specCwd, err := extractStartParams(w.bundlePath)
-	if err != nil {
-		return nil, errgrpc.ToGRPC(fmt.Errorf("extract spec params: %w", err))
-	}
-
-	// FIFO paths were stored at Create time from CreateTaskRequest.Stdout/Stderr.
-	if err := w.Start(ctx, specArgs, specEnv, specCwd, w.stdoutFIFO, w.stderrFIFO, s.publisher, s.context); err != nil {
+	if err := t.Start(ctx, s.publisher, s.context); err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
-	return &shimapi.StartResponse{Pid: w.Pid()}, nil
-}
-
-// extractStartParams reads the OCI spec from the bundle and returns the
-// process args, env, and cwd. FIFO paths are not read here — they come
-// from the ttrpc request.
-func extractStartParams(bundlePath string) (args []string, env []string, cwd string, err error) {
-	specPath := bundlePath + "/config.json"
-	data, readErr := os.ReadFile(specPath)
-	if readErr != nil {
-		return nil, nil, "", fmt.Errorf("read config.json: %w", readErr)
-	}
-
-	// Minimal struct to decode the parts of the OCI spec we need.
-	var spec struct {
-		Process struct {
-			Args []string `json:"args"`
-			Env  []string `json:"env"`
-			Cwd  string   `json:"cwd"`
-		} `json:"process"`
-	}
-	if jsonErr := json.Unmarshal(data, &spec); jsonErr != nil {
-		return nil, nil, "", fmt.Errorf("parse config.json: %w", jsonErr)
-	}
-
-	return spec.Process.Args, spec.Process.Env, spec.Process.Cwd, nil
+	return &shimapi.StartResponse{Pid: t.Pid()}, nil
 }
 
 // readSpec reads the bundle's whole OCI spec.
@@ -265,11 +273,22 @@ func readSpec(bundlePath string) (*specs.Spec, error) {
 
 // Delete stops and destroys a WPAR and unmounts the bundle rootfs.
 func (s *Service) Delete(ctx context.Context, r *shimapi.DeleteRequest) (*shimapi.DeleteResponse, error) {
-	log.G(ctx).WithField("id", r.ID).Debug("wpar: Delete")
+	log.G(ctx).WithField("id", r.ID).WithField("exec_id", r.ExecID).Debug("wpar: Delete")
 
 	w, err := s.get(r.ID)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
+	}
+	if r.ExecID != "" {
+		p, err := w.Execs().get(r.ExecID)
+		if err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		if err := w.Execs().remove(r.ExecID); err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		pid, status, exitedAt := p.status()
+		return &shimapi.DeleteResponse{Pid: pid, ExitStatus: status, ExitedAt: timestamp(exitedAt)}, nil
 	}
 
 	exitCode, exitedAt := w.ExitStatus()
@@ -286,18 +305,14 @@ func (s *Service) Delete(ctx context.Context, r *shimapi.DeleteRequest) (*shimap
 
 	s.mu.Lock()
 	delete(s.tasks, r.ID)
+	if wp, ok := w.(*WPAR); ok {
+		s.teardowns[r.ID] = wp.teardownDone
+	}
 	// Release any goroutines blocked in Wait so they don't leak.
 	w.releaseWaiters()
 	s.mu.Unlock()
 
-	resp := &shimapi.DeleteResponse{
-		Pid:        w.Pid(),
-		ExitStatus: exitCode,
-	}
-	if !exitedAt.IsZero() {
-		resp.ExitedAt = timestamppb.New(exitedAt)
-	}
-	return resp, nil
+	return &shimapi.DeleteResponse{Pid: w.Pid(), ExitStatus: exitCode, ExitedAt: timestamp(exitedAt)}, nil
 }
 
 // State returns the current status of the WPAR.
@@ -305,6 +320,25 @@ func (s *Service) State(ctx context.Context, r *shimapi.StateRequest) (*shimapi.
 	w, err := s.get(r.ID)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
+	}
+
+	if r.ExecID != "" {
+		p, err := w.Execs().get(r.ExecID)
+		if err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		pid, status, exitedAt := p.status()
+		resp := &shimapi.StateResponse{
+			ID: r.ID, ExecID: r.ExecID, Bundle: w.BundlePath(), Pid: pid,
+			Stdin: p.stdio.stdin, Stdout: p.stdio.stdout, Stderr: p.stdio.stderr,
+			Status: tasktypes.Status_CREATED, ExitStatus: status, ExitedAt: timestamp(exitedAt),
+		}
+		if !exitedAt.IsZero() {
+			resp.Status = tasktypes.Status_STOPPED
+		} else if pid != 0 {
+			resp.Status = tasktypes.Status_RUNNING
+		}
+		return resp, nil
 	}
 
 	exitCode, exitedAt := w.ExitStatus()
@@ -339,6 +373,16 @@ func (s *Service) Kill(ctx context.Context, r *shimapi.KillRequest) (*emptypb.Em
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
+	if r.ExecID != "" {
+		p, err := w.Execs().get(r.ExecID)
+		if err == nil {
+			err = p.kill(ctx, r.Signal)
+		}
+		if err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		return &emptypb.Empty{}, nil
+	}
 	if err := w.Kill(ctx, r.Signal, r.All); err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
@@ -354,18 +398,30 @@ func (s *Service) Wait(ctx context.Context, r *shimapi.WaitRequest) (*shimapi.Wa
 		return nil, errgrpc.ToGRPC(err)
 	}
 
+	var (
+		done   <-chan struct{}
+		status = w.ExitStatus
+	)
+	if r.ExecID != "" {
+		p, err := w.Execs().get(r.ExecID)
+		if err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		done, status = p.done, func() (uint32, time.Time) {
+			_, status, exitedAt := p.status()
+			return status, exitedAt
+		}
+	} else {
+		done = w.Wait()
+	}
 	select {
 	case <-ctx.Done():
 		return nil, errgrpc.ToGRPC(ctx.Err())
-	case <-w.Wait():
+	case <-done:
 	}
 
-	exitCode, exitedAt := w.ExitStatus()
-	resp := &shimapi.WaitResponse{ExitStatus: exitCode}
-	if !exitedAt.IsZero() {
-		resp.ExitedAt = timestamppb.New(exitedAt)
-	}
-	return resp, nil
+	exitCode, exitedAt := status()
+	return &shimapi.WaitResponse{ExitStatus: exitCode, ExitedAt: timestamp(exitedAt)}, nil
 }
 
 // Connect returns the shim and task PIDs.
@@ -384,43 +440,129 @@ func (s *Service) Connect(ctx context.Context, r *shimapi.ConnectRequest) (*shim
 // Shutdown stops the shim process.  It is a no-op while any tasks remain
 // (matches the runc shim behaviour — the shim must not exit while a pod's
 // sandbox and containers share the same process).
+//
+// containerd calls it right after Delete, when the WPAR is still being removed.
+// Exiting then would abandon the removal halfway and leak its directories, so
+// the call returns at once but the process exits only when all is removed.
 func (s *Service) Shutdown(ctx context.Context, r *shimapi.ShutdownRequest) (*emptypb.Empty, error) {
 	log.G(ctx).Debug("wpar: Shutdown")
 	s.mu.Lock()
-	remaining := len(s.tasks)
+	idle := s.idle()
+	// The container of a pod may be in creation when its sandbox ends.
+	s.wantExit = s.creating > 0
 	s.mu.Unlock()
-	if remaining == 0 {
-		s.sd.Shutdown()
+	if idle {
+		s.exitWhenIdle()
 	}
 	return &emptypb.Empty{}, nil
 }
 
-// Pids returns the list of PIDs inside the WPAR.
-// For now we return only the known init PID.
+// idle reports whether there is no task, nor one in creation. The caller holds
+// s.mu.
+func (s *Service) idle() bool { return len(s.tasks)+s.creating == 0 }
+
+// exitWhenIdle ends the shim once all removals have finished, unless there is
+// another task by then, which will bring its own Shutdown.
+func (s *Service) exitWhenIdle() {
+	s.mu.Lock()
+	var pending []<-chan struct{}
+	for _, done := range s.teardowns {
+		pending = append(pending, done)
+	}
+	s.mu.Unlock()
+	go func() {
+		for _, done := range pending {
+			<-done
+		}
+		s.mu.Lock()
+		idle := s.idle()
+		s.mu.Unlock()
+		if idle {
+			s.sd.Shutdown()
+		}
+	}()
+}
+
+// waitTeardown waits until the WPAR of a deleted task with this ID is removed.
+func (s *Service) waitTeardown(ctx context.Context, id string) error {
+	s.mu.Lock()
+	done, ok := s.teardowns[id]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return fmt.Errorf("previous WPAR of task %q is still being removed: %w", id, ctx.Err())
+	}
+	s.mu.Lock()
+	delete(s.teardowns, id)
+	s.mu.Unlock()
+	return nil
+}
+
+// Pids returns all processes of the container.
 func (s *Service) Pids(ctx context.Context, r *shimapi.PidsRequest) (*shimapi.PidsResponse, error) {
-	w, err := s.get(r.ID)
+	t, err := s.get(r.ID)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
-	pid := w.Pid()
+	pids, err := t.Pids()
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
 	resp := &shimapi.PidsResponse{}
-	if pid != 0 {
-		resp.Processes = append(resp.Processes, &tasktypes.ProcessInfo{Pid: pid})
+	for _, pid := range pids {
+		resp.Processes = append(resp.Processes, &tasktypes.ProcessInfo{Pid: uint32(pid)})
 	}
 	return resp, nil
 }
 
-// Stats returns resource statistics for the WPAR.
-// Full implementation requires parsing lswpar -E output; returns not-implemented for now.
+// Stats returns the CPU time, resident memory and number of processes of the
+// container, in the cgroup v1 format, which containerd's clients understand.
+// There is nothing to fill in the other fields with.
 func (s *Service) Stats(ctx context.Context, r *shimapi.StatsRequest) (*shimapi.StatsResponse, error) {
-	return nil, errgrpc.ToGRPC(errdefs.ErrNotImplemented)
+	t, err := s.get(r.ID)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	if t.CurrentState() != StateActive {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("container %q is not running: %w", r.ID, errdefs.ErrFailedPrecondition))
+	}
+	u, err := t.Usage()
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	data, err := typeurl.MarshalAnyToProto(u.metrics())
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	return &shimapi.StatsResponse{Stats: data}, nil
 }
 
-// Exec is not yet fully implemented. Returns ErrNotImplemented with proper gRPC
-// error conversion so CRI can handle it gracefully.
+// Exec prepares an additional process in a running container. Start runs it.
 func (s *Service) Exec(ctx context.Context, r *shimapi.ExecProcessRequest) (*emptypb.Empty, error) {
-	log.G(ctx).WithField("id", r.ID).WithField("exec_id", r.ExecID).Debug("wpar: Exec not implemented")
-	return nil, errgrpc.ToGRPC(errdefs.ErrNotImplemented)
+	log.G(ctx).WithField("id", r.ID).WithField("exec_id", r.ExecID).Debug("wpar: Exec")
+
+	t, err := s.get(r.ID)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	if r.Terminal {
+		return nil, errgrpc.ToGRPC(asInvalid(refuse("terminal")))
+	}
+	if t.CurrentState() != StateActive {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("container %q is not running: %w", r.ID, errdefs.ErrFailedPrecondition))
+	}
+	var proc specs.Process
+	if err := json.Unmarshal(r.Spec.GetValue(), &proc); err != nil {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("%w: parse the process: %w", errdefs.ErrInvalidArgument, err))
+	}
+	if err := t.Exec(r.ExecID, &proc, newStdio(r.Stdin, r.Stdout, r.Stderr)); err != nil {
+		return nil, errgrpc.ToGRPC(asInvalid(err))
+	}
+	return &emptypb.Empty{}, nil
 }
 
 // Pause — WPARs do not support suspend; not implemented.
@@ -438,14 +580,31 @@ func (s *Service) Checkpoint(ctx context.Context, r *shimapi.CheckpointTaskReque
 	return nil, errgrpc.ToGRPC(errdefs.ErrNotImplemented)
 }
 
-// ResizePty — TTY resize inside a WPAR is not yet implemented.
+// ResizePty — there are no terminals; Create and Exec refuse them.
 func (s *Service) ResizePty(ctx context.Context, r *shimapi.ResizePtyRequest) (*emptypb.Empty, error) {
 	return nil, errgrpc.ToGRPC(errdefs.ErrNotImplemented)
 }
 
-// CloseIO — closing stdio FDs for exec processes is not yet implemented.
+// CloseIO says that the client has closed its end of the stdin FIFO, which it
+// may have done before the process was there to notice.
 func (s *Service) CloseIO(ctx context.Context, r *shimapi.CloseIORequest) (*emptypb.Empty, error) {
-	return nil, errgrpc.ToGRPC(errdefs.ErrNotImplemented)
+	t, err := s.get(r.ID)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	if !r.Stdin {
+		return &emptypb.Empty{}, nil
+	}
+	if r.ExecID == "" {
+		t.CloseStdin()
+		return &emptypb.Empty{}, nil
+	}
+	p, err := t.Execs().get(r.ExecID)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	p.stdio.input.close()
+	return &emptypb.Empty{}, nil
 }
 
 // Update — dynamic resource updates for WPARs are not yet implemented.
@@ -463,6 +622,14 @@ func (s *Service) get(id string) (task, error) {
 		return nil, fmt.Errorf("task %q: %w", id, errdefs.ErrNotFound)
 	}
 	return w, nil
+}
+
+// timestamp converts t; the zero time stands for "not yet".
+func timestamp(t time.Time) *timestamppb.Timestamp {
+	if t.IsZero() {
+		return nil
+	}
+	return timestamppb.New(t)
 }
 
 // bundleRootfs returns the path to the OCI bundle's rootfs directory.

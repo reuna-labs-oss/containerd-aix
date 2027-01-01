@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -53,6 +54,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/atomicfile"
 	"github.com/containerd/containerd/v2/pkg/dialer"
 	"github.com/containerd/containerd/v2/pkg/identifiers"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/protobuf"
 	"github.com/containerd/containerd/v2/pkg/protobuf/proto"
 	ptypes "github.com/containerd/containerd/v2/pkg/protobuf/types"
@@ -75,16 +77,23 @@ func init() {
 	timeout.Set(loadTimeout, 5*time.Second)
 	timeout.Set(cleanupTimeout, 5*time.Second)
 	timeout.Set(shutdownTimeout, 3*time.Second)
+	if goruntime.GOOS == "aix" {
+		// Cleanup includes the removal of a WPAR. Cut short, it leaves mounts
+		// and processes behind.
+		timeout.Set(cleanupTimeout, 2*time.Minute)
+	}
 }
 
-func loadShim(ctx context.Context, bundle *Bundle, onClose func()) (_ ShimInstance, retErr error) {
+func loadShim(ctx context.Context, path string, onClose func()) (_ ShimInstance, retErr error) {
+	id := filepath.Base(path)
+	ns, _ := namespaces.Namespace(ctx)
 	shimCtx, cancelShimLog := context.WithCancel(ctx)
 	defer func() {
 		if retErr != nil {
 			cancelShimLog()
 		}
 	}()
-	f, err := openShimLog(shimCtx, bundle, client.AnonReconnectDialer)
+	f, err := openShimLog(shimCtx, id, path, client.AnonReconnectDialer)
 	if err != nil {
 		return nil, fmt.Errorf("open shim log pipe when reload: %w", err)
 	}
@@ -113,12 +122,12 @@ func loadShim(ctx context.Context, bundle *Bundle, onClose func()) (_ ShimInstan
 		f.Close()
 	}
 
-	params, err := restoreBootstrapParams(bundle.Path)
+	params, err := restoreBootstrapParams(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read bootstrap.json when restoring bundle %q: %w", bundle.ID, err)
+		return nil, fmt.Errorf("failed to read bootstrap.json when restoring bundle %q: %w", id, err)
 	}
 
-	conn, err := makeConnection(ctx, bundle.ID, params, onCloseWithShimLog, client.AnonReconnectDialer)
+	conn, err := makeConnection(ctx, id, params, onCloseWithShimLog, client.AnonReconnectDialer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to make connection: %w", err)
 	}
@@ -133,7 +142,9 @@ func loadShim(ctx context.Context, bundle *Bundle, onClose func()) (_ ShimInstan
 	address := fmt.Sprintf("%s+%s", params.Protocol, params.Address)
 
 	shim := &shim{
-		bundle:    bundle,
+		id:        id,
+		namespace: ns,
+		path:      path,
 		client:    conn,
 		address:   address,
 		version:   int(params.Version),
@@ -202,8 +213,10 @@ func cleanupAfterDeadShim(ctx context.Context, id string, rt *runtime.NSMap[Shim
 // which by then may be cancelled or out of budget.
 //
 // A failed delete returns before shutting the shim down and closing its client,
-// so both are done here. It also leaves the bundle in place (only a successful
-// delete removes it), so callers that own one must remove it on error. The shim
+// so both are done here. Closing the client runs the shim binary's delete
+// action in the bundle, and this waits for it to finish. A failed delete also
+// leaves the bundle in place (only a successful delete removes it), so callers
+// that own one must remove it on error. The shim
 // map is untouched: callers reach this having already removed the task, or never
 // added it.
 func cleanupShimTask(ctx context.Context, st *shimTask) error {
@@ -227,6 +240,17 @@ func cleanupShimTask(ctx context.Context, st *shimTask) error {
 	st.Shutdown(dctx)
 	st.Close()
 
+	// The delete action reads the bundle, which callers remove after this
+	// returns. Wait for it with a new timeout, since Shutdown may have used up
+	// the previous one.
+	if c, ok := st.Client().(onCloseWaiter); ok {
+		dctx, cancel = timeout.WithContext(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		if werr := c.UserOnCloseWait(dctx); werr != nil {
+			return errors.Join(err, fmt.Errorf("close wait error: %w", werr))
+		}
+	}
+
 	return err
 }
 
@@ -242,7 +266,11 @@ type ShimInstance interface {
 	// Namespace of this shim.
 	Namespace() string
 	// Bundle is a file system path to shim's bundle.
+	//
+	// Deprecated: use WorkDir.
 	Bundle() string
+	// WorkDir is a file system path to shim's working directory.
+	WorkDir() string
 	// Client returns the underlying TTRPC or GRPC client object for this shim.
 	// The underlying object can be either *ttrpc.Client or grpc.ClientConnInterface.
 	Client() any
@@ -476,8 +504,23 @@ func (gc *grpcConn) UserOnCloseWait(ctx context.Context) error {
 	}
 }
 
+// onCloseWaiter is implemented by shim clients that run an on-close callback
+// when the connection closes.
+type onCloseWaiter interface {
+	// UserOnCloseWait blocks until the on-close callback returns or ctx is done.
+	UserOnCloseWait(ctx context.Context) error
+}
+
+var (
+	_ onCloseWaiter = (*ttrpc.Client)(nil)
+	_ onCloseWaiter = (*grpcConn)(nil)
+)
+
 type shim struct {
-	bundle  *Bundle
+	id        string
+	namespace string
+	// path is the shim's working directory.
+	path    string
 	client  any
 	address string
 	version int
@@ -501,7 +544,7 @@ func (s *shim) BootstrapResult() *bootapi.BootstrapResult {
 
 // ID of the shim/task
 func (s *shim) ID() string {
-	return s.bundle.ID
+	return s.id
 }
 
 func (s *shim) Endpoint() (string, int) {
@@ -518,11 +561,18 @@ func (s *shim) Downgrade() error {
 }
 
 func (s *shim) Namespace() string {
-	return s.bundle.Namespace
+	return s.namespace
 }
 
+// Bundle is a file system path to shim's bundle.
+//
+// Deprecated: use WorkDir.
 func (s *shim) Bundle() string {
-	return s.bundle.Path
+	return s.path
+}
+
+func (s *shim) WorkDir() string {
+	return s.path
 }
 
 func (s *shim) Client() any {
@@ -531,41 +581,26 @@ func (s *shim) Client() any {
 
 // Close closes the underlying client connection.
 func (s *shim) Close() error {
-	if ttrpcClient, ok := s.client.(*ttrpc.Client); ok {
-		return ttrpcClient.Close()
+	if c, ok := s.client.(io.Closer); ok {
+		return c.Close()
 	}
-
-	if grpcClient, ok := s.client.(*grpcConn); ok {
-		return grpcClient.Close()
-	}
-
 	return nil
 }
 
 func (s *shim) Delete(ctx context.Context) error {
 	var result []error
 
-	if ttrpcClient, ok := s.client.(*ttrpc.Client); ok {
-		if err := ttrpcClient.Close(); err != nil {
-			result = append(result, fmt.Errorf("failed to close ttrpc client: %w", err))
-		}
+	if err := s.Close(); err != nil {
+		result = append(result, fmt.Errorf("failed to close shim client: %w", err))
+	}
 
-		if err := ttrpcClient.UserOnCloseWait(ctx); err != nil {
+	if c, ok := s.client.(onCloseWaiter); ok {
+		if err := c.UserOnCloseWait(ctx); err != nil {
 			result = append(result, fmt.Errorf("close wait error: %w", err))
 		}
 	}
 
-	if grpcClient, ok := s.client.(*grpcConn); ok {
-		if err := grpcClient.Close(); err != nil {
-			result = append(result, fmt.Errorf("failed to close grpc client: %w", err))
-		}
-
-		if err := grpcClient.UserOnCloseWait(ctx); err != nil {
-			result = append(result, fmt.Errorf("close wait error: %w", err))
-		}
-	}
-
-	if err := s.bundle.Delete(); err != nil {
+	if err := deleteDir(s.path); err != nil {
 		log.G(ctx).WithField("id", s.ID()).WithError(err).Error("failed to delete bundle")
 		result = append(result, fmt.Errorf("failed to delete bundle: %w", err))
 	}
@@ -710,14 +745,14 @@ func (s *shimTask) delete(ctx context.Context, removeTask func(ctx context.Conte
 	return exit, nil
 }
 
-func (s *shimTask) Create(ctx context.Context, opts runtime.CreateOpts) (runtime.Task, error) {
+func (s *shimTask) Create(ctx context.Context, bundle string, opts runtime.CreateOpts) (runtime.Task, error) {
 	topts := opts.TaskOptions
 	if topts == nil || topts.GetValue() == nil {
 		topts = opts.RuntimeOptions
 	}
 	request := &task.CreateTaskRequest{
 		ID:         s.ID(),
-		Bundle:     s.Bundle(),
+		Bundle:     bundle,
 		Stdin:      opts.IO.Stdin,
 		Stdout:     opts.IO.Stdout,
 		Stderr:     opts.IO.Stderr,
@@ -761,7 +796,7 @@ func (s *shimTask) Create(ctx context.Context, opts runtime.CreateOpts) (runtime
 				return nil, fmt.Errorf("failed to decompress archive %s for import: %w", rootfsDiffTar.Name(), err)
 			}
 
-			rootfs := filepath.Join(s.Bundle(), "rootfs")
+			rootfs := filepath.Join(bundle, "rootfs")
 			_, err = archive.Apply(
 				ctx,
 				rootfs,
@@ -954,9 +989,6 @@ func (s *shimTask) State(ctx context.Context) (runtime.State, error) {
 		ID: s.ID(),
 	})
 	if err != nil {
-		if errdefs.IsDeadlineExceeded(err) {
-			return runtime.State{}, err
-		}
 		if !errors.Is(err, ttrpc.ErrClosed) {
 			return runtime.State{}, errgrpc.ToNative(err)
 		}

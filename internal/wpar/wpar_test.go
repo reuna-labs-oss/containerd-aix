@@ -19,6 +19,9 @@
 package wpar
 
 import (
+	"math"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -127,5 +130,31 @@ func TestShellQuote(t *testing.T) {
 				t.Errorf("shellQuote(%q) = %q has unbalanced quotes after stripping escapes", tc.input, got)
 			}
 		})
+	}
+}
+
+func TestLocalNames(t *testing.T) {
+	t.Setenv("NSORDER", "bind")
+	t.Setenv("WPAR_TEST_KEEP", "yes")
+	cmd := localNames(exec.Command("/usr/bin/env"))
+	cmd.Dir = "/"
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(out), "\n")
+	for _, want := range []string{"NSORDER=local", "WPAR_TEST_KEEP=yes"} {
+		if !slices.Contains(lines, want) {
+			t.Errorf("no %s in the environment:\n%s", want, out)
+		}
+	}
+}
+
+func TestUsageMetrics(t *testing.T) {
+	for limit, want := range map[uint64]uint64{0: math.MaxUint64, 100 << 20: 100 << 20} {
+		m := containerUsage{rssBytes: 4096, memoryLimit: limit}.metrics().Memory
+		if m.Usage.Limit != want || m.Usage.Usage != 4096 || m.TotalRSS != 4096 {
+			t.Errorf("limit %d: got %v", limit, m)
+		}
 	}
 }

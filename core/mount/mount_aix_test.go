@@ -18,7 +18,11 @@
 
 package mount
 
-import "testing"
+import (
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
 
 func TestIsUmountNotMounted(t *testing.T) {
 	tests := []struct {
@@ -39,6 +43,11 @@ func TestIsUmountNotMounted(t *testing.T) {
 		{
 			desc:   "AIX 7.3 Could not find anything to unmount",
 			output: "umount: Could not find anything to unmount",
+			want:   true,
+		},
+		{
+			desc:   "AIX 7.2 message in the en_US locale",
+			output: "umount: 0506-347 Cannot find anything to unmount.",
 			want:   true,
 		},
 		{
@@ -111,6 +120,18 @@ func TestIsUmountBusy(t *testing.T) {
 			got := isUmountBusy(tc.output)
 			if got != tc.want {
 				t.Errorf("isUmountBusy(%q) = %v, want %v", tc.output, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestUnmountNotMounted runs umount(8), whose messages depend on the locale.
+func TestUnmountNotMounted(t *testing.T) {
+	for _, lang := range []string{"C", "en_US"} {
+		t.Run(lang, func(t *testing.T) {
+			t.Setenv("LANG", lang)
+			if err := unmount(t.TempDir(), 0); err != unix.EINVAL {
+				t.Errorf("unmount of a directory that is not mounted: %v, want EINVAL", err)
 			}
 		})
 	}
