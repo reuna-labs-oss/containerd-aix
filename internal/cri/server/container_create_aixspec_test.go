@@ -197,6 +197,7 @@ func TestAIXPrivilegedAnnotationCannotBePassedThrough(t *testing.T) {
 func applyAIXPlatformOpts(t *testing.T, ctr *runtime.ContainerConfig, img *imagespec.ImageConfig) (*runtimespec.Spec, error) {
 	t.Helper()
 	c := newTestCRIService()
+	c.config.DisableApparmor = true // on Linux, reading its profiles takes root
 	opts, err := c.platformSpecOpts(aixPlatform, ctr, img)
 	if err != nil {
 		return nil, err
