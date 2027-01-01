@@ -73,6 +73,11 @@ func init() {
 					config.Registry.ConfigPath = "/etc/containerd/certs.d:/etc/docker/certs.d"
 				}
 			}
+			// AIX has no Docker to be compatible with, and the transfer service
+			// takes the list above for the name of one directory.
+			if runtime.GOOS == "aix" && config.Registry.ConfigPath == "" && len(config.Registry.Mirrors) == 0 {
+				config.Registry.ConfigPath = "/etc/containerd/certs.d"
+			}
 
 			if warnings, err := criconfig.ValidateImageConfig(ic.Context, &config); err != nil {
 				return nil, fmt.Errorf("invalid cri image config: %w", err)
