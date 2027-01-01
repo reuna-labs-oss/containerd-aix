@@ -67,6 +67,24 @@ WPAR cannot reach the node or anything else, and cannot be reached. Since that i
 not what the pod asked for, a WPAR handler refuses pods, unless its configuration
 says `network = "none"`.
 
+With `ClusterFirstWithHostNet` as its `dnsPolicy`, a pod in host mode gets the name
+servers of the cluster in `/etc/resolv.conf`. AIX must be able to reach them, and
+there is no kube-proxy for AIX: `aix-machine-config-operator` has a service proxy.
+WPARs get no `/etc/resolv.conf`.
+
+## Images
+
+The `pause` image of Kubernetes has no variant for AIX. By default containerd makes
+a sandbox image of its own, `localhost/aix-pause:1`, which runs the `sleep` of the
+node. It is made again if it is missing. Another image can be set as `sandbox` in
+`plugins.'io.containerd.cri.v1.images'.pinned_images`.
+
+Registries are configured in `/etc/containerd/certs.d` (see [hosts.md](hosts.md)),
+without a setting in `config.toml`.
+
+The snapshots are in `/var/lib/containerd`. `/var` of a new AIX is too small for
+them, so make a file system for that directory or increase `/var`.
+
 ## What is refused
 
 The shim and the CRI plugin refuse what they cannot provide, rather than run a

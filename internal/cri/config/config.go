@@ -70,9 +70,6 @@ const (
 	ModePodSandbox SandboxControllerMode = "podsandbox"
 	// ModeShim means use whatever Controller implementation provided by shim.
 	ModeShim SandboxControllerMode = "shim"
-	// DefaultSandboxImage is the default image to use for sandboxes when empty or
-	// for default configurations.
-	DefaultSandboxImage = "registry.k8s.io/pause:3.10.2"
 	// IOTypeFifo is container io implemented by creating named pipe
 	IOTypeFifo = "fifo"
 	// IOTypeStreaming is container io implemented by connecting the streaming api to sandbox endpoint
