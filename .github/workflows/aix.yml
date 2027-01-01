@@ -1,0 +1,42 @@
+# Builds the AIX port; see docs/aix.md. The tests that need AIX do not run here.
+name: AIX
+on:
+  push:
+    branches: [main, 'aix-*']
+  pull_request:
+permissions:
+  contents: read
+env:
+  CGO_ENABLED: "0"
+jobs:
+  aix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Shell syntax
+        run: |
+          sudo apt-get install -y ksh
+          ksh -n contrib/aix/build-wpar-template.sh
+      - name: Unit tests of the shim's portable parts
+        run: go test ./internal/wpar ./core/runtime/v2
+      - name: Cross-build
+        env:
+          GOOS: aix
+          GOARCH: ppc64
+        run: |
+          for c in containerd containerd-shim-wpar-v1 ctr; do go build -o "bin/aix/$c" "./cmd/$c"; done
+          magic=$(head -c 2 bin/aix/containerd | od -An -tx1 | tr -d ' ')
+          [ "$magic" = 01f7 ] || { echo "not a 64-bit AIX executable: $magic"; exit 1; }
+      - name: Vet and compile the tests for AIX
+        env:
+          GOOS: aix
+          GOARCH: ppc64
+        run: |
+          go vet ./internal/wpar ./cmd/containerd-shim-wpar-v1 ./core/runtime/v2 ./internal/cri/server/...
+          go test -c -o /dev/null ./internal/wpar
+          go test -c -o /dev/null ./internal/cri/server
+      - name: Unit tests of the CRI plugin for AIX pods
+        run: go test -run AIX ./internal/cri/server
