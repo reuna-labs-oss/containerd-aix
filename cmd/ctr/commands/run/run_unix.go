@@ -238,6 +238,18 @@ func NewContainer(ctx context.Context, client *containerd.Client, cmd *cli.Comma
 			opts = append(opts, oci.WithTTY)
 		}
 
+		if p, err := platforms.Parse(platform); err == nil && p.OS == "aix" {
+			// The default AIX spec has no Linux section, and the options
+			// below do nothing without one. With it, the AIX runtime gets
+			// the resource limits, and refuses what it does not support.
+			opts = append(opts, func(_ context.Context, _ oci.Client, _ *containers.Container, s *oci.Spec) error {
+				if s.Linux == nil {
+					s.Linux = &specs.Linux{}
+				}
+				return nil
+			})
+		}
+
 		privileged := cmd.Bool("privileged")
 		privilegedWithoutHostDevices := cmd.Bool("privileged-without-host-devices")
 		if privilegedWithoutHostDevices && !privileged {

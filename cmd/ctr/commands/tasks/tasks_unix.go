@@ -114,9 +114,9 @@ func NewTask(ctx context.Context, client *containerd.Client, container container
 	if err != nil {
 		return nil, err
 	}
-	stdinC.closer = func() {
+	stdinC.setCloser(func() {
 		_ = t.CloseIO(ctx, containerd.WithStdinCloser)
-	}
+	})
 	return t, nil
 }
 
