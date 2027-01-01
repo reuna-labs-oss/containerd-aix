@@ -695,7 +695,7 @@ func (c *criService) buildContainerSpec(
 			config,
 			sandboxConfig,
 			imageConfig,
-			extraMounts,
+			append(c.linuxContainerMounts(config, attachments), extraMounts...),
 			ociRuntime,
 		)
 	default:

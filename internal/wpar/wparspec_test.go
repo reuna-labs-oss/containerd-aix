@@ -66,6 +66,18 @@ func TestPlanWPARAccepts(t *testing.T) {
 	}
 }
 
+func TestPlanWPARResolvConf(t *testing.T) {
+	s := baseSpec()
+	s.Mounts = []specs.Mount{hostsFileBind, {Type: "bind", Source: "/var/lib/containerd/x/resolv.conf", Destination: "/etc/resolv.conf"}}
+	p, err := PlanWPAR(s, wparCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Mounts) != 1 || p.Mounts[0].Destination != hostsFileBind.Destination {
+		t.Errorf("a WPAR without network got the name servers of the pod: %+v", p.Mounts)
+	}
+}
+
 func TestPlanWPARRefuses(t *testing.T) {
 	mount := func(src, dst string, opts ...string) func(*specs.Spec) {
 		return func(s *specs.Spec) {

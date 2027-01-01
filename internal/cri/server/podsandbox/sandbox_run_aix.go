@@ -19,7 +19,10 @@
 package podsandbox
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -77,14 +80,63 @@ func (c *Controller) sandboxContainerSpecOpts(config *runtime.PodSandboxConfig, 
 	return []oci.SpecOpts{}, nil
 }
 
-// setupSandboxFiles sets up necessary sandbox files including /dev/shm, /etc/hosts,
-// /etc/resolv.conf and /etc/hostname.
+const resolvConfPath = "/etc/resolv.conf"
+
+// getResolvPath returns the path of the resolv.conf of the sandbox.
+func (c *Controller) getResolvPath(id string) string {
+	return filepath.Join(c.getSandboxRootDir(id), "resolv.conf")
+}
+
+// setupSandboxFiles writes the resolv.conf of a pod on the network of the node:
+// AIX images have none. The kubelet supplies /etc/hosts, AIX does not use
+// /etc/hostname, and a pod without the network of the node has no network at all,
+// where a name server would only make lookups wait.
 func (c *Controller) setupSandboxFiles(id string, config *runtime.PodSandboxConfig) error {
+	if !sharesNodeNetwork(config) {
+		return nil
+	}
+	dns := config.GetDnsConfig()
+	if dns == nil {
+		err := c.os.CopyFile(resolvConfPath, c.getResolvPath(id), 0644)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("failed to copy the resolv.conf of the node: %w", err)
+		}
+		return nil
+	}
+	if err := c.os.WriteFile(c.getResolvPath(id), []byte(resolvConf(dns)), 0644); err != nil {
+		return fmt.Errorf("failed to write the resolv.conf of the sandbox: %w", err)
+	}
 	return nil
 }
 
+// resolvConf converts the DNS configuration of a pod to the format of resolv.conf.
+func resolvConf(dns *runtime.DNSConfig) string {
+	var b strings.Builder
+	if s := dns.GetSearches(); len(s) > 0 {
+		fmt.Fprintf(&b, "search %s\n", strings.Join(s, " "))
+	}
+	for _, s := range dns.GetServers() {
+		fmt.Fprintf(&b, "nameserver %s\n", s)
+	}
+	if o := dns.GetOptions(); len(o) > 0 {
+		fmt.Fprintf(&b, "options %s\n", strings.Join(o, " "))
+	}
+	return b.String()
+}
+
+func sharesNodeNetwork(config *runtime.PodSandboxConfig) bool {
+	return config.GetLinux().GetSecurityContext().GetNamespaceOptions().GetNetwork() == runtime.NamespaceMode_NODE
+}
+
+// sandboxAttachments returns the file that setupSandboxFiles creates as a mount
+// for each container of the pod.
 func (c *Controller) sandboxAttachments(id string, config *runtime.PodSandboxConfig) *apitypes.SandboxAttachments {
-	return nil
+	if !sharesNodeNetwork(config) {
+		return nil
+	}
+	return &apitypes.SandboxAttachments{Mounts: []*apitypes.Mount{
+		{Type: "bind", Source: c.getResolvPath(id), Target: resolvConfPath},
+	}}
 }
 
 // cleanupSandboxFiles unmount some sandbox files, we rely on the removal of sandbox root directory to

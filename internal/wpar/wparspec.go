@@ -18,6 +18,7 @@ package wpar
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -78,6 +79,11 @@ func PlanWPAR(spec *specs.Spec, cfg RuntimeConfig) (*WPARPlan, error) {
 		Limits:   l,
 	}
 	for i, m := range spec.Mounts {
+		// A WPAR has no network. With a name server that it cannot reach, each
+		// lookup, such as those of its start scripts, would wait for a timeout.
+		if path.Clean(m.Destination) == "/etc/resolv.conf" {
+			continue
+		}
 		hm, err := planMount(m, p.NoSetuid, true)
 		if err == nil {
 			err = checkStanzaPaths(hm)
