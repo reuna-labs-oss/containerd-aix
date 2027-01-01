@@ -105,10 +105,80 @@ func TestAIXContainerSpecRefusesAddedCapabilities(t *testing.T) {
 	_, err := buildAIXTestSpec(t, ctr, sb, img, config.Runtime{})
 	require.ErrorContains(t, err, "adding capabilities is not supported on AIX")
 
-	// Dropping is not a grant and is accepted.
-	ctr.Linux.SecurityContext.Capabilities = &runtime.Capability{DropCapabilities: []string{"ALL"}}
-	_, err = buildAIXTestSpec(t, ctr, sb, img, config.Runtime{})
+}
+
+func TestAIXDropCapabilities(t *testing.T) {
+	ctr, _, img := aixTestConfigs()
+	ctr.Linux = &runtime.LinuxContainerConfig{SecurityContext: &runtime.LinuxContainerSecurityContext{
+		Capabilities:             &runtime.Capability{DropCapabilities: []string{"ALL"}},
+		SupplementalGroupsPolicy: runtime.SupplementalGroupsPolicy_Strict,
+	}}
+	_, err := applyAIXPlatformOpts(t, ctr, img)
+	require.ErrorContains(t, err, "runs as root", "root keeps its privileges")
+
+	ctr.Linux.SecurityContext.RunAsUser = &runtime.Int64Value{Value: 1000}
+	ctr.Linux.SecurityContext.RunAsGroup = &runtime.Int64Value{Value: 1000}
+	_, err = applyAIXPlatformOpts(t, ctr, img)
+	require.NoError(t, err, "another user has none to drop")
+}
+
+func TestAIXContainerSpecRefuses(t *testing.T) {
+	for name, change := range map[string]func(*runtime.ContainerConfig, *runtime.PodSandboxConfig){
+		"seccomp profile": func(c *runtime.ContainerConfig, _ *runtime.PodSandboxConfig) {
+			c.Linux.SecurityContext.Seccomp = &runtime.SecurityProfile{ProfileType: runtime.SecurityProfile_Localhost, LocalhostRef: "x"}
+		},
+		"old seccomp field": func(c *runtime.ContainerConfig, _ *runtime.PodSandboxConfig) {
+			c.Linux.SecurityContext.SeccompProfilePath = "localhost/x"
+		},
+		"AppArmor profile": func(c *runtime.ContainerConfig, _ *runtime.PodSandboxConfig) {
+			c.Linux.SecurityContext.Apparmor = &runtime.SecurityProfile{ProfileType: runtime.SecurityProfile_Localhost, LocalhostRef: "x"}
+		},
+		"ulimits": func(c *runtime.ContainerConfig, _ *runtime.PodSandboxConfig) {
+			c.Linux.SecurityContext.Ulimits = []*runtime.Ulimit{{}}
+		},
+		"sysctls": func(_ *runtime.ContainerConfig, s *runtime.PodSandboxConfig) {
+			s.Linux = &runtime.LinuxPodSandboxConfig{Sysctls: map[string]string{"a": "b"}}
+		},
+		"propagation": func(c *runtime.ContainerConfig, _ *runtime.PodSandboxConfig) {
+			c.Mounts = []*runtime.Mount{{ContainerPath: "/m", HostPath: "/", Propagation: runtime.MountPropagation_PROPAGATION_BIDIRECTIONAL}}
+		},
+		"cpuset": func(c *runtime.ContainerConfig, _ *runtime.PodSandboxConfig) {
+			c.Linux.Resources = &runtime.LinuxContainerResources{CpusetCpus: "0"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctr, sb, img := aixTestConfigs()
+			ctr.Linux = &runtime.LinuxContainerConfig{SecurityContext: &runtime.LinuxContainerSecurityContext{}}
+			change(ctr, sb)
+			_, err := buildAIXTestSpec(t, ctr, sb, img, config.Runtime{})
+			require.ErrorContains(t, err, "not supported on AIX")
+		})
+	}
+}
+
+func TestAIXContainerSpecResourcesHostnameNamespaces(t *testing.T) {
+	ctr, sb, img := aixTestConfigs()
+	sb.Hostname = "pod"
+	sb.Linux = &runtime.LinuxPodSandboxConfig{SecurityContext: &runtime.LinuxSandboxSecurityContext{
+		NamespaceOptions: &runtime.NamespaceOption{Network: runtime.NamespaceMode_NODE, Pid: runtime.NamespaceMode_CONTAINER, Ipc: runtime.NamespaceMode_NODE},
+	}}
+	ctr.Linux = &runtime.LinuxContainerConfig{
+		Resources: &runtime.LinuxContainerResources{CpuQuota: 50000, CpuPeriod: 100000, CpuShares: 512, MemoryLimitInBytes: 1 << 30, OomScoreAdj: 900},
+		// What the kubelet sends for most pods.
+		SecurityContext: &runtime.LinuxContainerSecurityContext{Seccomp: &runtime.SecurityProfile{ProfileType: runtime.SecurityProfile_RuntimeDefault}},
+	}
+	spec, err := buildAIXTestSpec(t, ctr, sb, img, config.Runtime{PodAnnotations: []string{"*"}})
 	require.NoError(t, err)
+	assert.Equal(t, "pod", spec.Hostname)
+	assert.Contains(t, spec.Process.Env, "HOSTNAME=pod")
+	assert.Equal(t, "network,ipc", spec.Annotations[aixHostNamespacesAnnotation])
+	require.NotNil(t, spec.Linux)
+	r := spec.Linux.Resources
+	assert.Equal(t, &runtimespec.Linux{Resources: r}, spec.Linux, "nothing but resources")
+	assert.EqualValues(t, 50000, *r.CPU.Quota)
+	assert.EqualValues(t, 100000, *r.CPU.Period)
+	assert.EqualValues(t, 512, *r.CPU.Shares)
+	assert.EqualValues(t, 1<<30, *r.Memory.Limit)
 }
 
 func TestAIXPrivilegedAnnotationCannotBePassedThrough(t *testing.T) {

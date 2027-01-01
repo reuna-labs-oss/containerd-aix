@@ -22,9 +22,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/containerd/errdefs"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
-
-	containerstore "github.com/containerd/containerd/v2/internal/cri/store/container"
 )
 
 // UpdateContainerResources updates ContainerConfig of the container.
@@ -33,13 +32,5 @@ func (c *criService) UpdateContainerResources(ctx context.Context, r *runtime.Up
 	if err != nil {
 		return nil, fmt.Errorf("failed to find container: %w", err)
 	}
-	// Update resources in status update transaction, so that:
-	// 1) There won't be race condition with container start.
-	// 2) There won't be concurrent resource update to the same container.
-	if err := container.Status.Update(func(status containerstore.Status) (containerstore.Status, error) {
-		return status, nil
-	}); err != nil {
-		return nil, fmt.Errorf("failed to update resources: %w", err)
-	}
-	return &runtime.UpdateContainerResourcesResponse{}, nil
+	return nil, fmt.Errorf("update the resources of container %q: %w", container.ID, errdefs.ErrNotImplemented)
 }

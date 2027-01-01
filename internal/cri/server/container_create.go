@@ -601,6 +601,8 @@ func (c *criService) platformSpecOpts(
 			return nil, err
 		}
 		specOpts = append(specOpts, groupOpts...)
+		// After WithUser, which finds out who the user is.
+		specOpts = append(specOpts, aixDropCapabilities(config))
 	}
 
 	// Now grab the truly platform specific options (seccomp, apparmor etc. for linux

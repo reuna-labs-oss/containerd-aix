@@ -113,7 +113,8 @@ func (c *criService) getMetricsHandler(ctx context.Context, sandboxID string) (m
 		return func(meta containerstore.Metadata, stats *types.Metric) (containerStats, error) {
 			return c.windowsContainerMetrics(meta, stats, snapshotter)
 		}, nil
-	case "linux":
+	case "linux", "aix":
+		// The AIX shim reports its few figures in the cgroup v1 format.
 		return func(meta containerstore.Metadata, stats *types.Metric) (containerStats, error) {
 			return c.linuxContainerMetrics(meta, stats, snapshotter)
 		}, nil

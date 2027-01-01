@@ -21,6 +21,7 @@ package podsandbox
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	apitypes "github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/core/snapshots"
@@ -33,6 +34,9 @@ import (
 )
 
 func (c *Controller) sandboxContainerSpec(id string, config *runtime.PodSandboxConfig, imageConfig *imagespec.ImageConfig, _ string, _ string, runtimePodAnnotations []string) (*runtimespec.Spec, error) {
+	if s := config.GetLinux().GetSysctls(); len(s) > 0 {
+		return nil, fmt.Errorf("sysctls are not supported on AIX: %v", s)
+	}
 	// The pause image must have an entrypoint or cmd.
 	if len(imageConfig.Entrypoint) == 0 && len(imageConfig.Cmd) == 0 {
 		return nil, fmt.Errorf("invalid empty entrypoint and cmd in image config %+v", imageConfig)
@@ -49,6 +53,21 @@ func (c *Controller) sandboxContainerSpec(id string, config *runtime.PodSandboxC
 		oci.WithAnnotations(util.GetPassthroughAnnotations(config.Annotations, runtimePodAnnotations)),
 		oci.WithAnnotations(annotations.DefaultCRIAnnotations(id, "", c.getSandboxImageName(), config, true)),
 	)
+	// The shim refuses what its mode cannot share; see aixHostNamespaces in the
+	// server package.
+	var ns []string
+	nsOpts := config.GetLinux().GetSecurityContext().GetNamespaceOptions()
+	for _, o := range []struct {
+		name string
+		mode runtime.NamespaceMode
+	}{{"network", nsOpts.GetNetwork()}, {"pid", nsOpts.GetPid()}, {"ipc", nsOpts.GetIpc()}} {
+		if o.mode == runtime.NamespaceMode_NODE {
+			ns = append(ns, o.name)
+		}
+	}
+	specOpts = append(specOpts, oci.WithAnnotations(map[string]string{
+		"io.kubernetes.cri.aix-host-namespaces": strings.Join(ns, ","),
+	}))
 	return c.runtimeSpec(id, specOpts...)
 }
 
