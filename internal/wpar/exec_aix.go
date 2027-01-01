@@ -135,8 +135,32 @@ func closeAll(files *[]*os.File) {
 	*files = nil
 }
 
-// attach connects cmd to the FIFOs. This does not block: stdout and stderr have
-// a reader here, and stdin is opened in the background.
+// readerTimeout is how long attach waits for containerd to open a FIFO.
+var readerTimeout = 10 * time.Second
+
+// waitForReader returns a writer of the FIFO once somebody has opened it, or is
+// opening it, for reading. It returns nil if nobody does for readerTimeout.
+func waitForReader(path string) (*os.File, error) {
+	deadline := time.Now().Add(readerTimeout)
+	for {
+		f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, unix.ENXIO) { // ENXIO: no reader
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			log.L.WithField("path", path).Warn("wpar: nobody reads the output")
+			return nil, nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// attach connects cmd to the FIFOs. It waits for the readers of stdout and
+// stderr, which containerd opens in the background; stdin is opened in the
+// background here.
 func (s stdio) attach(cmd *exec.Cmd) (_ *stdioFiles, retErr error) {
 	files := &stdioFiles{}
 	defer func() {
@@ -155,6 +179,16 @@ func (s stdio) attach(cmd *exec.Cmd) (_ *stdioFiles, retErr error) {
 		go s.input.copyTo(w)
 	}
 	open := func(path string) (*os.File, error) {
+		// Without a reader, what a process writes that ends at once is lost,
+		// and containerd then waits for a writer for ever. So first wait for
+		// containerd, and stay a writer until the process is one.
+		first, err := waitForReader(path)
+		if err != nil {
+			return nil, err
+		}
+		if first != nil {
+			defer first.Close()
+		}
 		// The process must not get SIGPIPE while containerd restarts and
 		// nobody reads, so keep a reader of our own, which reads nothing.
 		k, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
