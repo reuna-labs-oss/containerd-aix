@@ -1,3 +1,5 @@
+//go:build linux || aix
+
 /*
    Copyright The containerd Authors.
 
