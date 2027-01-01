@@ -270,7 +270,7 @@ func runCmdDetached(ctx context.Context, name string, args ...string) error {
 	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	log.G(ctx).WithField("cmd", append([]string{name}, args...)).Debug("wpar: running teardown command")
-	cmd := exec.CommandContext(bgCtx, name, args...)
+	cmd := localNames(exec.CommandContext(bgCtx, name, args...))
 	cmd.Dir = "/"
 	setSysProcAttr(cmd)
 	out, err := cmd.CombinedOutput()

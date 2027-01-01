@@ -19,6 +19,8 @@
 package wpar
 
 import (
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -127,5 +129,22 @@ func TestShellQuote(t *testing.T) {
 				t.Errorf("shellQuote(%q) = %q has unbalanced quotes after stripping escapes", tc.input, got)
 			}
 		})
+	}
+}
+
+func TestLocalNames(t *testing.T) {
+	t.Setenv("NSORDER", "bind")
+	t.Setenv("WPAR_TEST_KEEP", "yes")
+	cmd := localNames(exec.Command("/usr/bin/env"))
+	cmd.Dir = "/"
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(out), "\n")
+	for _, want := range []string{"NSORDER=local", "WPAR_TEST_KEEP=yes"} {
+		if !slices.Contains(lines, want) {
+			t.Errorf("no %s in the environment:\n%s", want, out)
+		}
 	}
 }

@@ -30,6 +30,9 @@
 # a copy of the template there, which would soon fill the root file system.
 
 set -e
+# mkwpar looks up the name of the WPAR, which waits for a name server that does
+# not answer.
+export NSORDER=local
 TEMPLATE=/wpars/.template
 NAME=ctdtemplate
 

@@ -292,7 +292,7 @@ func haveTemplate(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	cmd := exec.CommandContext(ctx, "lslpp", "-qLc", "bos.rte", "bos.mp64")
+	cmd := localNames(exec.CommandContext(ctx, "lslpp", "-qLc", "bos.rte", "bos.mp64"))
 	cmd.Dir = "/"
 	out, err := cmd.Output()
 	if err != nil {
@@ -595,7 +595,7 @@ func (w *WPAR) checkMounts() error {
 func (w *WPAR) command(proc *specs.Process, streams stdio, id string) (_ *exec.Cmd, _ *stdioFiles, retErr error) {
 	input := streams.input
 	streams.input = nil
-	cmd := exec.Command("clogin", w.name) //nolint:gosec
+	cmd := localNames(exec.Command("clogin", w.name)) //nolint:gosec
 	cmd.Dir = "/"
 	files, err := streams.attach(cmd)
 	if err != nil {
@@ -1141,10 +1141,22 @@ func (w *WPAR) Wait() <-chan struct{} {
 
 // ---- helpers ----------------------------------------------------------------
 
+// localNames keeps an AIX command from asking a name server. mkwpar looks up the
+// hostname of the WPAR, which no name server knows, and lslpp runs rpm, which
+// looks up the one of the node. If the name server does not answer, each lookup
+// takes over a minute, and a pod sandbox more than the two minutes that the
+// kubelet waits for it.
+// The WPARs have no network, so there is nothing to find. Programs in the
+// container do not get the variable: they start with an environment of their own.
+func localNames(cmd *exec.Cmd) *exec.Cmd {
+	cmd.Env = append(cmd.Environ(), "NSORDER=local")
+	return cmd
+}
+
 // runCmdAt executes an external WPAR management command from the given working
 // directory (always "/" for safety), logging stdout/stderr.
 func runCmdAt(ctx context.Context, dir, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := localNames(exec.CommandContext(ctx, name, args...))
 	cmd.Dir = dir
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -1165,7 +1177,7 @@ func runCmdAt(ctx context.Context, dir, name string, args ...string) error {
 // which outputs a single "name:state" line, e.g. "mywpar:A".
 // "lswpar -n NAME" is NOT a valid flag combination.
 func lswparState(name string) (State, error) {
-	out, err := exec.Command("lswpar", "-c", "-q", "-a", "name,state", name).Output()
+	out, err := localNames(exec.Command("lswpar", "-c", "-q", "-a", "name,state", name)).Output()
 	if err != nil {
 		return StateUnknown, fmt.Errorf("lswpar -c -q -a name,state %s: %w", name, err)
 	}
