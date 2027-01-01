@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -76,6 +77,11 @@ func init() {
 	timeout.Set(loadTimeout, 5*time.Second)
 	timeout.Set(cleanupTimeout, 5*time.Second)
 	timeout.Set(shutdownTimeout, 3*time.Second)
+	if goruntime.GOOS == "aix" {
+		// Cleanup includes the removal of a WPAR. Cut short, it leaves mounts
+		// and processes behind.
+		timeout.Set(cleanupTimeout, 2*time.Minute)
+	}
 }
 
 func loadShim(ctx context.Context, path string, onClose func()) (_ ShimInstance, retErr error) {

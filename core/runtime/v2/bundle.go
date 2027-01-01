@@ -23,10 +23,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/containerd/typeurl/v2"
+	"github.com/moby/sys/mountinfo"
 	"github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/containerd/containerd/v2/core/mount"
@@ -165,6 +167,17 @@ func deleteDir(path string) error {
 	}
 	if err := os.Remove(rootfs); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove bundle rootfs: %w", err)
+	}
+	// The AIX shim mounts the volumes of a container below the bundle. If its
+	// cleanup failed, removing the bundle would delete what is in them.
+	if runtime.GOOS == "aix" {
+		left, err := mountinfo.GetMounts(mountinfo.PrefixFilter(path))
+		if err != nil {
+			return err
+		}
+		if len(left) > 0 {
+			return fmt.Errorf("not removing bundle %s: %s is still mounted", path, left[0].Mountpoint)
+		}
 	}
 	err := atomicDelete(path)
 	if err == nil {
