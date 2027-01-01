@@ -203,6 +203,17 @@ func TestGetAvailableBytes(t *testing.T) {
 			workingSetBytes: 500,
 			expected:        5000 - 500,
 		},
+		{
+			desc: "over the limit",
+			memory: &v1.MemoryStat{
+				Usage: &v1.MemoryEntry{
+					Limit: 5000,
+					Usage: 6000,
+				},
+			},
+			workingSetBytes: 6000,
+			expected:        0,
+		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
 			got := getAvailableBytes(test.memory, test.workingSetBytes)
@@ -235,6 +246,15 @@ func TestGetAvailableBytesV2(t *testing.T) {
 			},
 			workingSetBytes: 500,
 			expected:        5000 - 500,
+		},
+		{
+			desc: "over the limit",
+			memory: &v2.MemoryStat{
+				UsageLimit: 5000,
+				Usage:      6000,
+			},
+			workingSetBytes: 6000,
+			expected:        0,
 		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
@@ -545,6 +565,8 @@ func platformBasedMetricsData(t *testing.T) *anypb.Any {
 			}}})
 	case "linux":
 		data, err = typeurl.MarshalAnyToProto(&v2.Metrics{CPU: &v2.CPUStat{UsageUsec: 100}})
+	case "aix":
+		data, err = typeurl.MarshalAnyToProto(&v1.Metrics{CPU: &v1.CPUStat{Usage: &v1.CPUUsage{Total: 100000}}})
 	default:
 		t.Fail()
 	}

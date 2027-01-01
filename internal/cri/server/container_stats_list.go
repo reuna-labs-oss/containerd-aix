@@ -476,7 +476,7 @@ func isMemoryUnlimited(v uint64) bool {
 // https://github.com/kubernetes/kubernetes/blob/b47f8263e18c7b13dba33fba23187e5e0477cdbd/pkg/kubelet/stats/helper.go#L68-L71
 func getAvailableBytes(memory *cg1.MemoryStat, workingSetBytes uint64) uint64 {
 	// memory limit - working set bytes
-	if !isMemoryUnlimited(memory.Usage.Limit) {
+	if !isMemoryUnlimited(memory.Usage.Limit) && memory.Usage.Limit > workingSetBytes {
 		return memory.Usage.Limit - workingSetBytes
 	}
 	return 0
@@ -484,7 +484,7 @@ func getAvailableBytes(memory *cg1.MemoryStat, workingSetBytes uint64) uint64 {
 
 func getAvailableBytesV2(memory *cg2.MemoryStat, workingSetBytes uint64) uint64 {
 	// memory limit (memory.max) for cgroupv2 - working set bytes
-	if !isMemoryUnlimited(memory.UsageLimit) {
+	if !isMemoryUnlimited(memory.UsageLimit) && memory.UsageLimit > workingSetBytes {
 		return memory.UsageLimit - workingSetBytes
 	}
 	return 0

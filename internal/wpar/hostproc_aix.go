@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	cgroupstats "github.com/containerd/cgroups/v3/cgroup1/stats"
 	"github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
 )
@@ -153,6 +155,24 @@ type containerUsage struct {
 	cpu      time.Duration
 	rssBytes uint64
 	pids     int
+
+	memoryLimit uint64 // in bytes, 0 without one
+}
+
+func (u containerUsage) metrics() *cgroupstats.Metrics {
+	limit := u.memoryLimit
+	if limit == 0 {
+		limit = math.MaxUint64 // what "no limit" is in cgroup v1
+	}
+	return &cgroupstats.Metrics{
+		Pids: &cgroupstats.PidsStat{Current: uint64(u.pids)},
+		CPU:  &cgroupstats.CPUStat{Usage: &cgroupstats.CPUUsage{Total: uint64(u.cpu)}},
+		Memory: &cgroupstats.MemoryStat{
+			RSS:      u.rssBytes,
+			TotalRSS: u.rssBytes,
+			Usage:    &cgroupstats.MemoryEntry{Usage: u.rssBytes, Limit: limit},
+		},
+	}
 }
 
 func (m *usageMeter) read(pids []int) containerUsage {

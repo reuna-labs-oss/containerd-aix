@@ -27,7 +27,6 @@ import (
 	"sync"
 	"time"
 
-	cgroupstats "github.com/containerd/cgroups/v3/cgroup1/stats"
 	shimapi "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/containerd/errdefs"
@@ -535,14 +534,7 @@ func (s *Service) Stats(ctx context.Context, r *shimapi.StatsRequest) (*shimapi.
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
-	data, err := typeurl.MarshalAnyToProto(&cgroupstats.Metrics{
-		Pids: &cgroupstats.PidsStat{Current: uint64(u.pids)},
-		CPU:  &cgroupstats.CPUStat{Usage: &cgroupstats.CPUUsage{Total: uint64(u.cpu)}},
-		Memory: &cgroupstats.MemoryStat{
-			RSS:   u.rssBytes,
-			Usage: &cgroupstats.MemoryEntry{Usage: u.rssBytes},
-		},
-	})
+	data, err := typeurl.MarshalAnyToProto(u.metrics())
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}

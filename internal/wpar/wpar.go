@@ -802,7 +802,9 @@ func (w *WPAR) Usage() (containerUsage, error) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.meter.read(pids), nil
+	u := w.meter.read(pids)
+	u.memoryLimit = uint64(w.plan.Limits.memory)
+	return u, nil
 }
 
 // releaseWaiters unblocks any goroutines blocked in Wait(). It is called
