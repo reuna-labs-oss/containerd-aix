@@ -36,23 +36,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	eventstypes "github.com/containerd/containerd/api/events"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/moby/sys/mountinfo"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/containerd/containerd/v2/core/runtime"
 	"github.com/containerd/containerd/v2/pkg/shim"
 )
 
@@ -77,8 +78,8 @@ func (s State) String() string {
 	}
 }
 
-// wparStateFile is a small JSON blob persisted next to the OCI bundle so the
-// shim can recover state after a restart.
+// wparStateFile is a small JSON blob persisted in the OCI bundle, so that the
+// next process can clean up after a shim that died.
 type wparStateFile struct {
 	ID       string    `json:"id"`
 	Name     string    `json:"name"`
@@ -125,32 +126,10 @@ type WPAR struct {
 
 	waiters []chan struct{} // closed when the WPAR transitions to StateDown
 
-	// Security subsystems — populated during the ordered startup sequence.
-	// All fields are set before the container process is released.
-
-	// policy is the unified security policy record for this container.
-	policy *SecurityPolicy
-
-	// wlm manages WLM CPU/memory/process controls.
-	wlm *WLMController
-
-	// kmod manages the per-WPAR syscall bitmap policy.
-	kmod *KmodPolicyManager
-
-	// procMon is the global /proc monitoring daemon (shared across WPARs).
-	procMon *ProcMonitor
-
-	// fsConfig holds the filesystem isolation configuration used during
-	// Setup and Teardown.
-	fsConfig *FSIsolationConfig
-
-	// hostname is the Kubernetes pod hostname assigned to this WPAR.
-	hostname string
-
-	// stdoutFIFO and stderrFIFO are the containerd FIFO paths stored at
-	// Create time (from CreateTaskRequest.Stdout/Stderr) and consumed at Start.
-	stdoutFIFO string
-	stderrFIFO string
+	plan  *WPARPlan
+	stdio stdio
+	execs execSet
+	meter usageMeter
 }
 
 // wparName derives a valid AIX WPAR name from a containerd task ID.
@@ -190,114 +169,15 @@ func statePath(bundlePath string) string {
 }
 
 // NewWPAR constructs a WPAR object from scratch (Create path).
-func NewWPAR(id, bundlePath, rootdir string) *WPAR {
+func NewWPAR(id, bundlePath, rootdir string, plan *WPARPlan) *WPAR {
 	return &WPAR{
 		id:         id,
 		name:       wparName(id),
 		bundlePath: bundlePath,
 		rootdir:    rootdir,
+		plan:       plan,
 		state:      StateDown,
 	}
-}
-
-// LoadWPAR restores a WPAR object from a persisted state file.
-func LoadWPAR(bundlePath string) (*WPAR, error) {
-	data, err := os.ReadFile(statePath(bundlePath))
-	if err != nil {
-		return nil, fmt.Errorf("read wpar state: %w", err)
-	}
-	var sf wparStateFile
-	if err := json.Unmarshal(data, &sf); err != nil {
-		return nil, fmt.Errorf("unmarshal wpar state: %w", err)
-	}
-	w := &WPAR{
-		id:         sf.ID,
-		name:       wparName(sf.ID),
-		bundlePath: bundlePath,
-		rootdir:    sf.RootDir,
-		wpool:      sf.Wpool,
-		pid:        sf.Pid,
-		exitCode:   sf.ExitCode,
-		exitedAt:   sf.ExitedAt,
-	}
-	// Reconcile with live lswpar state.
-	s, err := lswparState(w.name)
-	if err != nil {
-		// WPAR may not exist any more (e.g. after reboot).
-		w.state = StateDown
-	} else {
-		w.state = s
-	}
-	return w, nil
-}
-
-// WithSecurityPolicy attaches the unified security policy to the WPAR.
-// Must be called before the ordered startup sequence begins.
-func (w *WPAR) WithSecurityPolicy(p *SecurityPolicy) *WPAR {
-	w.mu.Lock()
-	w.policy = p
-	w.mu.Unlock()
-	return w
-}
-
-// SecurityPolicy returns the container's security policy (may be nil before
-// the startup sequence sets it).
-func (w *WPAR) SecurityPolicy() *SecurityPolicy {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.policy
-}
-
-// WithWLM attaches the WLM resource controller.
-func (w *WPAR) WithWLM(c *WLMController) *WPAR {
-	w.mu.Lock()
-	w.wlm = c
-	w.mu.Unlock()
-	return w
-}
-
-// WithKmod attaches the kmod policy manager.
-func (w *WPAR) WithKmod(k *KmodPolicyManager) *WPAR {
-	w.mu.Lock()
-	w.kmod = k
-	w.mu.Unlock()
-	return w
-}
-
-// WithProcMon attaches the global /proc monitor.
-func (w *WPAR) WithProcMon(m *ProcMonitor) *WPAR {
-	w.mu.Lock()
-	w.procMon = m
-	w.mu.Unlock()
-	return w
-}
-
-// WithFSConfig attaches the filesystem isolation configuration.
-func (w *WPAR) WithFSConfig(cfg *FSIsolationConfig) *WPAR {
-	w.mu.Lock()
-	w.fsConfig = cfg
-	w.mu.Unlock()
-	return w
-}
-
-// WithHostname sets the Kubernetes pod hostname for this WPAR.
-func (w *WPAR) WithHostname(h string) *WPAR {
-	w.mu.Lock()
-	w.hostname = h
-	w.mu.Unlock()
-	return w
-}
-
-// IsOOMKilled returns true when the WLM memory monitor terminated this
-// workload due to its configured memory limit.
-func (w *WPAR) IsOOMKilled() bool {
-	w.mu.Lock()
-	wlm := w.wlm
-	w.mu.Unlock()
-	if wlm == nil {
-		return false
-	}
-	return wlm.IsOOMKilled()
 }
 
 // ID returns the containerd task ID.
@@ -346,40 +226,62 @@ func (w *WPAR) saveState() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(statePath(w.bundlePath), data, 0600)
+	return replaceFile(statePath(w.bundlePath), data)
 }
 
-// wparTemplateDir is the sentinel directory whose existence triggers the
-// fast-clone path.  The template itself lives here.
-const wparTemplateDir = "/wpars/.template"
+// wparTemplateDir holds the template, a populated WPAR root made by
+// contrib/aix/build-wpar-template.sh, and wparTemplateLevel the level of AIX it
+// was made from.
+const (
+	wparTemplateDir   = "/wpars/.template"
+	wparTemplateLevel = wparTemplateDir + ".level"
+)
 
-// wpoolBase is the log=NULL file system used by the fast-clone path.
-// Copies go into /wpool/NAME; this is mounted on its own file system so the
-// pax copy runs at disk speed (~1 s) rather than through the journal (~2 min).
-// rmwpar leaves /wpool/NAME behind; Delete removes it.
+// wpoolBase holds the copies of the template. The script above can make it a
+// file system without a log, where copying is faster; nothing depends on that.
 const wpoolBase = "/wpool"
 
-// Create allocates the WPAR via mkwpar.
+// haveTemplate reports whether there is a usable template. The /usr of a WPAR
+// is the one of the host, so a root from another level of AIX does not fit it.
+func haveTemplate(ctx context.Context) (bool, error) {
+	if _, err := os.Stat(wparTemplateDir); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	want, err := os.ReadFile(wparTemplateLevel)
+	if errors.Is(err, os.ErrNotExist) {
+		log.G(ctx).Warnf("wpar: %s does not say which level of AIX %s is from; rebuild it with build-wpar-template.sh", wparTemplateLevel, wparTemplateDir)
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	cmd := exec.CommandContext(ctx, "lslpp", "-qLc", "bos.rte", "bos.mp64")
+	cmd.Dir = "/"
+	out, err := cmd.Output()
+	if err != nil {
+		return false, fmt.Errorf("lslpp: %w", err)
+	}
+	if got := installedLevels(string(out)); got != strings.TrimSpace(string(want)) {
+		return false, fmt.Errorf("the WPAR template is from another level of AIX (%q, the host has %q); rebuild it with build-wpar-template.sh", strings.TrimSpace(string(want)), got)
+	}
+	return true, nil
+}
+
+// Create allocates the WPAR.
 //
-// Fast path (mkwpar -p): if a pre-built template directory exists at
-// wparTemplateDir, we copy it into the per-WPAR directory and then call
-// "mkwpar -n NAME -p NAME" which attaches the existing /etc/filesystems
-// stanzas and skips the costly populate step (~1 s vs ~8 min).
+// With a template, a copy of it in /wpool becomes the root, and "mkwpar -p"
+// only registers the WPAR with the file systems in /etc/filesystems. Without
+// one, mkwpar populates the root, which takes minutes.
 //
-// Slow path (fallback): if no template exists, we fall back to the
-// traditional "mkwpar -n NAME -d BASEDIR -M directory=/ -M vfs=directory"
-// invocation followed by a pax rootfs copy.  This path works on a fresh box
-// but takes ~8 minutes per WPAR.
-//
-// mkwpar constraints (both paths):
+// mkwpar constraints:
 //   - The -d base directory must be empty; mkwpar creates it itself.
 //   - The parent of -d must exist with mode 0700.
 //   - WPAR names are at most 25 bytes and must not start with a digit.
-//   - Do NOT pass -N (that is the network flag, not "don't start").
-//   - mkwpar does not start the WPAR unless given -s.
-//   - -M flags must be separate words: "-M" "directory=/" "-M" "vfs=directory"
-//     (not a single "-M" "directory=/ vfs=directory" argument).
-func (w *WPAR) Create(ctx context.Context) error {
+//   - -N is the network flag, not "don't start"; mkwpar only starts with -s.
+//   - -M flags must be separate words: "-M" "directory=/" "vfs=directory".
+func (w *WPAR) Create(ctx context.Context) (retErr error) {
 	w.mu.Lock()
 	if w.state != StateDown {
 		w.mu.Unlock()
@@ -387,180 +289,116 @@ func (w *WPAR) Create(ctx context.Context) error {
 	}
 	w.mu.Unlock()
 
-	if _, err := os.Stat(wparTemplateDir); err == nil {
-		return w.createFast(ctx)
+	template, err := haveTemplate(ctx)
+	if err != nil {
+		return err
 	}
-	return w.createSlow(ctx)
-}
-
-// createFast implements the mkwpar -p fast-clone path.
-//
-// Steps (from the validation notes performance section):
-//  1. Create /wpool/NAME on the log=NULL file system (~1 s for 3,250 files).
-//  2. Copy the template directory tree into /wpool/NAME.
-//  3. Copy the container image rootfs on top of the template.
-//  4. Write four /etc/filesystems stanzas keyed by /wpars/NAME mount points,
-//     with the / stanza pointing dev at /wpool/NAME.  mkwpar -p attaches
-//     the stanzas — without them it fails or picks up the template's stanzas.
-//  5. Run "mkwpar -n NAME -p NAME" (~2 s).  Skips populate entirely.
-//
-// Teardown: rmwpar -F removes the kernel WPAR registration and its mounts
-// (~0.6 s).  It leaves /wpool/NAME behind; Delete removes it.
-func (w *WPAR) createFast(ctx context.Context) error {
-	wpoolDir := wpoolBase + "/" + w.name
-
-	if err := os.MkdirAll(wpoolBase, 0755); err != nil {
-		return fmt.Errorf("create %s: %w", wpoolBase, err)
+	if err := os.MkdirAll("/wpars", 0o700); err != nil {
+		return fmt.Errorf("create /wpars: %w", err)
 	}
-	// pax -rw -pe requires the destination to exist.
-	if err := os.MkdirAll(wpoolDir, 0755); err != nil {
-		return fmt.Errorf("create wpool dir %s: %w", wpoolDir, err)
+	if err := os.MkdirAll(w.ioDir(), 0o700); err != nil {
+		return err
+	}
+	baseDir := "/wpars/" + w.name
+	if template {
+		baseDir = wpoolBase + "/" + w.name
+		w.mu.Lock()
+		w.wpool = baseDir
+		w.mu.Unlock()
+	}
+	// From here on there is something to clean up, for Stop too.
+	if err := w.saveState(); err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			if err := removeWPAR(ctx, w.name, w.wpool); err != nil {
+				log.G(ctx).WithError(err).Error("wpar: cleanup after a failed create")
+			}
+		}
+	}()
+
+	if template {
+		if err := os.MkdirAll(baseDir, 0o755); err != nil {
+			return fmt.Errorf("create wpool dir %s: %w", baseDir, err)
+		}
+	}
+	args := []string{"-n", w.name}
+	if w.plan.Hostname != "" {
+		args = append(args, "-h", w.plan.Hostname)
+	}
+	if attrs := w.plan.Limits.wparAttributes(runtime.NumCPU()); attrs != nil {
+		args = append(append(args, "-R"), attrs...)
+	}
+	if template {
+		if err := copyRootfs(ctx, wparTemplateDir, baseDir); err != nil {
+			return fmt.Errorf("copy wpar template: %w", err)
+		}
+		// mkwpar -p mounts the root to look at it, but does not make the
+		// mount point.
+		if err := os.MkdirAll("/wpars/"+w.name, 0o700); err != nil {
+			return err
+		}
+		args = append(args, "-p", w.name)
+	} else {
+		args = append(args, "-d", baseDir)
+		for _, dir := range []string{"/", "/home", "/tmp", "/var"} {
+			// By default mkwpar makes logical volumes in rootvg for the last
+			// three, mounted over what the image has there.
+			args = append(args, "-M", "directory="+dir, "vfs=directory")
+		}
+		if err := runCmdAt(ctx, "/", "mkwpar", args...); err != nil {
+			return fmt.Errorf("mkwpar: %w", err)
+		}
+	}
+	if err := copyRootfs(ctx, w.rootdir, baseDir); err != nil {
+		return fmt.Errorf("copy image rootfs: %w", err)
 	}
 
-	// Copy template then overlay the container image rootfs.
-	if err := copyRootfs(ctx, wparTemplateDir, wpoolDir); err != nil {
-		_ = os.RemoveAll(wpoolDir)
-		return fmt.Errorf("copy wpar template: %w", err)
+	if err := mkdirInRoot(baseDir, wparIODir); err != nil {
+		return err
 	}
-	if err := copyRootfs(ctx, w.rootdir, wpoolDir); err != nil {
-		_ = os.RemoveAll(wpoolDir)
-		return fmt.Errorf("copy image rootfs into wpool: %w", err)
+	// Like runc, create a missing working directory.
+	if cwd := w.plan.Process.Cwd; cwd != "" {
+		if _, shared := underHostShared(cwd); !shared {
+			if err := mkdirInRoot(baseDir, cwd); err != nil {
+				return fmt.Errorf("create working directory: %w", err)
+			}
+		}
 	}
-
-	// Record wpool so Delete can clean it up even after a shim restart.
-	w.mu.Lock()
-	w.wpool = wpoolDir
-	w.mu.Unlock()
-
-	// Write /etc/filesystems stanzas for this WPAR before mkwpar -p.
-	// The / stanza's dev points at wpoolDir (the log=NULL copy, not /wpars/NAME).
-	if err := w.writeFilesystemsStanzas(wpoolDir); err != nil {
-		_ = os.RemoveAll(wpoolDir)
-		return fmt.Errorf("write /etc/filesystems stanzas: %w", err)
+	mounts := slices.Clone(w.plan.Mounts)
+	for i, m := range mounts {
+		rel, err := makeMountPoint(baseDir, m.Destination, m.Source)
+		if err != nil {
+			return fmt.Errorf("mount %s: %w", m.Destination, err)
+		}
+		mounts[i].Destination = rel
+		// The image decides where its links lead.
+		if err := checkStanzaPaths(mounts[i]); err != nil {
+			return err
+		}
 	}
-
-	// mkwpar -n NAME -p NAME: attach the stanzas we just wrote.
-	if err := runCmdAt(ctx, "/", "mkwpar", "-n", w.name, "-p", w.name); err != nil {
-		_ = w.removeFilesystemsStanzas()
-		_ = os.RemoveAll(wpoolDir)
-		return fmt.Errorf("mkwpar -p: %w", err)
+	fs := stanzas(w.name, wparFilesystems(baseDir, w.ioDir(), w.plan.NoSetuid, mounts))
+	if err := setFilesystems(w.name, fs); err != nil {
+		return err
 	}
-
+	if template {
+		if err := runCmdAt(ctx, "/", "mkwpar", args...); err != nil {
+			return fmt.Errorf("mkwpar -p: %w", err)
+		}
+	}
 	return w.saveState()
 }
 
-// writeFilesystemsStanzas appends the four required /etc/filesystems stanzas
-// for the new WPAR to the host's /etc/filesystems file.
-//
-// The stanzas mirror the layout written by a normal mkwpar:
-//   - /     namefs (rw) over baseDir (the /wpool/NAME copy on fast path)
-//   - /usr  namefs (ro) from the host
-//   - /opt  namefs (ro) from the host
-//   - /proc namefs (rw) over /proc  — NOT procfs; mkwpar writes namefs here
-//
-// mkwpar -p skips all file system creation and the costly populate step; it
-// only calls into the kernel to register the WPAR against the stanzas it
-// finds in /etc/filesystems. Without this step, -p either fails or attaches
-// the template's stanzas (which point to the wrong directory).
-func (w *WPAR) writeFilesystemsStanzas(baseDir string) error {
-	// Stanza names are full mount-point paths so mkwpar -p and rmwpar find them.
-	// type = WPAR name so rmwpar recognises and removes them on delete.
-	// mount = true would mean "mount at boot from global env" — omit it.
-	mp := "/wpars/" + w.name
-	stanzas := mp + ":\n" +
-		"\tdev\t\t= " + baseDir + "\n" +
-		"\tvfs\t\t= namefs\n" +
-		"\ttype\t\t= " + w.name + "\n" +
-		"\n" +
-		mp + "/usr:\n" +
-		"\tdev\t\t= /usr\n" +
-		"\tvfs\t\t= namefs\n" +
-		"\ttype\t\t= " + w.name + "\n" +
-		"\toptions\t\t= ro\n" +
-		"\n" +
-		mp + "/opt:\n" +
-		"\tdev\t\t= /opt\n" +
-		"\tvfs\t\t= namefs\n" +
-		"\ttype\t\t= " + w.name + "\n" +
-		"\toptions\t\t= ro\n" +
-		"\n" +
-		mp + "/proc:\n" +
-		"\tdev\t\t= /proc\n" +
-		"\tvfs\t\t= namefs\n" +
-		"\ttype\t\t= " + w.name + "\n" +
-		"\toptions\t\t= rw\n" +
-		"\n"
-
-	return writeFilesystemsAtomic(stanzas)
-}
-
-// removeFilesystemsStanzas removes the stanzas added by writeFilesystemsStanzas.
-// Called on rollback when mkwpar -p fails.
-// Stanza names are full mount-point paths (/wpars/NAME, /wpars/NAME/usr, …).
-func (w *WPAR) removeFilesystemsStanzas() error {
-	prefix := "/wpars/" + w.name
-	return rewriteFilesystemsAtomic(func(line string) bool {
-		// A stanza header for this WPAR starts with the full mount-point path
-		// followed by ':'.  Skip the header and all indented attribute lines.
-		return strings.HasPrefix(line, prefix+":") ||
-			strings.HasPrefix(line, prefix+"/")
-	})
-}
-
-// splitLines splits s into lines without trailing newlines.
-func splitLines(s string) []string {
-	var lines []string
-	start := 0
-	for i, c := range s {
-		if c == '\n' {
-			lines = append(lines, s[start:i])
-			start = i + 1
-		}
-	}
-	if start < len(s) {
-		lines = append(lines, s[start:])
-	}
-	return lines
-}
+// ioDir holds the FIFOs for the input of the WPAR's processes.
+func (w *WPAR) ioDir() string { return filepath.Join(w.bundlePath, "wpar-io") }
 
 const etcFilesystems = "/etc/filesystems"
 
-// writeFilesystemsAtomic appends stanzas to /etc/filesystems under a POSIX
-// advisory lock (fcntl F_SETLKW), then rewrites atomically via a temp file +
-// rename.  The lock is held on /etc/filesystems.lck (a file that is never
-// deleted so the lock descriptor survives shim restarts).  The kernel releases
-// it automatically when the process exits, so a crashed shim cannot strand it.
-//
-// Note: mkwpar/rmwpar/crfs/chfs do NOT use this lock.  A concurrent AIX tool
-// write can still race, though this is less likely than shim-against-shim.
-func writeFilesystemsAtomic(stanzas string) error {
+// setFilesystems replaces the entries of a WPAR in /etc/filesystems.
+func setFilesystems(wparName, add string) error {
 	return modifyFilesystemsAtomic(func(data []byte) ([]byte, error) {
-		// Trim trailing blank lines, then append one blank separator before
-		// the new stanzas.  This prevents blank lines from accumulating across
-		// multiple Create calls.
-		trimmed := strings.TrimRight(string(data), "\n")
-		return []byte(trimmed + "\n\n" + stanzas), nil
-	})
-}
-
-// rewriteFilesystemsAtomic removes all stanzas whose header line satisfies
-// isHeader from /etc/filesystems, under a lock.  A stanza consists of its
-// header line and any immediately following whitespace-indented lines
-// (tab or space, to cope with tools that rewrite with spaces).
-func rewriteFilesystemsAtomic(isHeader func(string) bool) error {
-	return modifyFilesystemsAtomic(func(data []byte) ([]byte, error) {
-		var out []byte
-		skip := false
-		for _, line := range splitLines(string(data)) {
-			if len(line) > 0 && line[0] != '\t' && line[0] != ' ' {
-				// Non-indented line: a stanza header (or blank separator).
-				skip = isHeader(line)
-			}
-			if !skip {
-				out = append(out, []byte(line+"\n")...)
-			}
-		}
-		return out, nil
+		return []byte(withStanzas(string(data), wparName, add)), nil
 	})
 }
 
@@ -623,31 +461,6 @@ func modifyFilesystemsAtomic(fn func([]byte) ([]byte, error)) error {
 	return nil
 }
 
-// createSlow implements the traditional mkwpar path (no pre-built template).
-func (w *WPAR) createSlow(ctx context.Context) error {
-	// mkwpar creates the base directory itself; the parent must be mode 0700.
-	baseDir := "/wpars/" + w.name
-	if err := os.MkdirAll("/wpars", 0700); err != nil {
-		return fmt.Errorf("create /wpars: %w", err)
-	}
-
-	// One -M flag with two separate attribute words: directory=/ vfs=directory.
-	// (Two separate -M flags each with one attribute is also rejected by mkwpar.)
-	args := []string{"-n", w.name, "-d", baseDir, "-M", "directory=/", "vfs=directory"}
-	if err := runCmdAt(ctx, "/", "mkwpar", args...); err != nil {
-		return fmt.Errorf("mkwpar: %w", err)
-	}
-
-	if err := copyRootfs(ctx, w.rootdir, baseDir); err != nil {
-		if rmErr := runCmdDetached(ctx, "rmwpar", "-F", w.name); rmErr != nil {
-			log.G(ctx).WithError(rmErr).Warn("wpar: failed to remove WPAR after failed create")
-		}
-		return fmt.Errorf("copy rootfs to wpar base: %w", err)
-	}
-
-	return w.saveState()
-}
-
 // copyRootfs copies src into dst using "pax -rw -pe" (preserving metadata).
 func copyRootfs(ctx context.Context, src, dst string) error {
 	// pax -rw -pe . <dst> (run from src)
@@ -664,132 +477,231 @@ func copyRootfs(ctx context.Context, src, dst string) error {
 
 // Start activates the WPAR via startwpar, then launches the container process
 // via clogin(1) inside the running WPAR.
-func (w *WPAR) Start(ctx context.Context, proc *specs.Process, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) error {
+func (w *WPAR) Start(ctx context.Context, publisher shim.Publisher, pubCtx context.Context) error {
 	if err := runCmdAt(ctx, "/", "startwpar", w.name); err != nil {
 		return fmt.Errorf("startwpar: %w", err)
 	}
-
 	w.mu.Lock()
 	w.state = StateActive
 	w.mu.Unlock()
-
 	if err := w.saveState(); err != nil {
 		return err
 	}
-
-	// Run the container process inside the WPAR via clogin(1).
-	// clogin joins its arguments into a single shell command, so every
-	// argument must be shell-quoted.
-	if err := w.runProcess(ctx, proc, stdoutFIFO, stderrFIFO, publisher, pubCtx); err != nil {
-		return fmt.Errorf("run container process: %w", err)
+	// startwpar reports a file system that it could not mount, and succeeds.
+	// Without this check the container would write its data to the image.
+	if err := w.checkMounts(); err != nil {
+		return err
 	}
 
-	return w.saveState()
-}
-
-// runProcess launches the container command inside the WPAR via clogin(1).
-// It records the PID of the clogin process, which is used as the task PID.
-//
-// clogin quirks (from the test report):
-//   - "clogin NAME CMD" — NOT "clogin -R NAME CMD" (-R is for WPAR name, but
-//     the correct form without flags is simply "clogin NAME CMD").
-//   - clogin joins all arguments into one string and passes it to a shell.
-//     Every argument must be shell-quoted.
-//   - The process must NOT be started with exec.CommandContext because ttrpc
-//     cancels the request context as soon as the Start handler returns, which
-//     would deliver SIGKILL to clogin immediately.  Use exec.Command instead
-//     and manage the lifetime explicitly.
-//   - stdin does not pass through (the program inside gets EBADF). We connect
-//     /dev/null.
-//   - We wire stdout and stderr to containerd's FIFOs.
-//   - clogin passes the exit code through; for signal death we report 128+sig.
-func (w *WPAR) runProcess(_ context.Context, proc *specs.Process, stdoutFIFO, stderrFIFO string, publisher shim.Publisher, pubCtx context.Context) error {
-	if proc == nil || len(proc.Args) == 0 {
-		return fmt.Errorf("runProcess: no command specified")
+	cmd, files, err := w.command(w.plan.Process, w.stdio, "init")
+	if err != nil {
+		return err
 	}
-
-	// clogin NAME SHELLCMD  (no -R flag)
-	// Do NOT use exec.CommandContext here: ttrpc cancels the Start handler's
-	// context on return, which would immediately SIGKILL the clogin process.
-	cmd := exec.Command("clogin", w.name, cloginCommand(proc)) //nolint:gosec
-	cmd.Dir = "/"
-	cmd.Stdin = nil // /dev/null inherited from the process
-
-	// Wire stdout/stderr to containerd's FIFOs.
-	if stdoutFIFO != "" {
-		f, err := os.OpenFile(stdoutFIFO, os.O_WRONLY, 0)
-		if err != nil {
-			return fmt.Errorf("open stdout fifo %s: %w", stdoutFIFO, err)
-		}
-		cmd.Stdout = f
-		defer f.Close()
-	}
-	if stderrFIFO != "" {
-		f, err := os.OpenFile(stderrFIFO, os.O_WRONLY, 0)
-		if err != nil {
-			return fmt.Errorf("open stderr fifo %s: %w", stderrFIFO, err)
-		}
-		cmd.Stderr = f
-		defer f.Close()
-	}
-
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	files.afterStart()
+	if err != nil {
+		files.afterExit()
 		return fmt.Errorf("clogin: %w", err)
 	}
-
-	pid := uint32(cmd.Process.Pid)
 	// Set before waiting: a short-lived container may exit, and publish its
 	// TaskExit with this PID, before Start gets to record it.
 	w.mu.Lock()
-	w.pid = pid
+	w.pid = uint32(cmd.Process.Pid)
 	w.mu.Unlock()
+	go func() {
+		err := cmd.Wait()
+		files.afterExit()
+		w.exited(err, publisher, pubCtx)
+	}()
+	return w.saveState()
+}
 
-	// Wait for clogin in the background; close the WPAR waiters when done
-	// and publish the TaskExit event so ctr/CRI learns the container exited.
-	go w.waitForProcess(cmd, publisher, pubCtx)
-
+func (w *WPAR) checkMounts() error {
+	mounted, err := mountPoints()
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(etcFilesystems)
+	if err != nil {
+		return err
+	}
+	for _, mp := range stanzaMounts(string(data), w.name) {
+		if !mounted[mp] {
+			return fmt.Errorf("startwpar did not mount %s", mp)
+		}
+	}
 	return nil
 }
 
-// waitForProcess waits for the clogin process to exit, records the exit code,
-// notifies all waiters, and publishes the TaskExit event.
-func (w *WPAR) waitForProcess(cmd *exec.Cmd, publisher shim.Publisher, pubCtx context.Context) {
-	err := cmd.Wait()
-
-	var exitCode uint32
+// command returns the command that runs proc inside the WPAR, connected to
+// streams. Its PID is the one of clogin.
+//
+// clogin quirks:
+//   - "clogin NAME CMD": it joins all arguments into one string and passes it
+//     to a shell, so every argument must be shell-quoted.
+//   - The process must NOT be started with exec.CommandContext because ttrpc
+//     cancels the request context as soon as the Start handler returns, which
+//     would deliver SIGKILL to clogin immediately.
+//   - stdin does not pass through (the program inside gets EBADF), and the
+//     stderr of a program that ends soon is lost more often than not. So each
+//     stream takes a FIFO in the WPAR; see feedStdin and relayOutput. What
+//     clogin writes itself still goes to containerd directly.
+//   - clogin passes the exit code through; for signal death see
+//     signalledExitCode.
+func (w *WPAR) command(proc *specs.Process, streams stdio, id string) (_ *exec.Cmd, _ *stdioFiles, retErr error) {
+	input := streams.input
+	streams.input = nil
+	cmd := exec.Command("clogin", w.name) //nolint:gosec
+	cmd.Dir = "/"
+	files, err := streams.attach(cmd)
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			// Use syscall.WaitStatus.Signaled() to detect signal death.
-			// exitErr.Sys().(interface{ Signal() int }) never matches on AIX
-			// because syscall.WaitStatus.Signal() returns syscall.Signal, not int.
-			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-				exitCode = uint32(128 + ws.Signal())
-			} else {
-				exitCode = uint32(exitErr.ExitCode())
+		return nil, nil, err
+	}
+	defer func() {
+		if retErr != nil {
+			files.afterExit()
+		}
+	}()
+
+	// The redirections come first, to catch the shell's own messages too.
+	shellCmd := "exec"
+	// redirect adds a FIFO for a stream and returns its path for this process:
+	// a FIFO only connects processes that open it by the same mount.
+	redirect := func(op, stream string) (string, error) {
+		name := stream + "-" + id
+		path := filepath.Join(w.ioDir(), name)
+		if err := unix.Mkfifo(path, 0o600); err != nil {
+			return "", fmt.Errorf("create the %s fifo: %w", stream, err)
+		}
+		files.onExit = append(files.onExit, func() { _ = os.Remove(path) })
+		shellCmd += " " + op + " " + shellQuote(wparIODir+"/"+name)
+		return filepath.Join("/wpars", w.name, wparIODir, name), nil
+	}
+	for _, o := range []struct{ op, stream, dst string }{{">", "stdout", streams.stdout}, {"2>", "stderr", streams.stderr}} {
+		if o.dst == "" {
+			continue
+		}
+		src, err := redirect(o.op, o.stream)
+		if err != nil {
+			return nil, nil, err
+		}
+		finish, err := relayOutput(src, o.dst)
+		if err != nil {
+			return nil, nil, fmt.Errorf("relay %s: %w", o.stream, err)
+		}
+		files.onExit = append(files.onExit, finish)
+	}
+	if input != nil {
+		dst, err := redirect("<", "stdin")
+		if err != nil {
+			return nil, nil, err
+		}
+		ended := make(chan struct{})
+		files.onExit = append(files.onExit, func() {
+			close(ended)
+			input.close()
+		})
+		go feedStdin(input, dst, ended)
+	} else {
+		shellCmd += " < /dev/null"
+	}
+	cmd.Args = append(cmd.Args, shellCmd+"; "+cloginCommand(proc))
+	return cmd, files, nil
+}
+
+// relayOutput copies what processes write to the FIFO src to containerd's FIFO
+// dst, which must have a reader. finish ends that after the process has ended.
+// It first passes on what is still in the FIFO, but does not wait for processes
+// left in the background that have it open.
+func relayOutput(src, dst string) (finish func(), err error) {
+	in, err := os.OpenFile(src, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	// Until there is a writer, reading would report the end.
+	keeper, err := os.OpenFile(src, os.O_WRONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		in.Close()
+		return nil, err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY, 0)
+	if err != nil {
+		in.Close()
+		keeper.Close()
+		return nil, err
+	}
+	done := make(chan struct{})
+	ended := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer in.Close()
+		defer out.Close()
+		_, err := io.Copy(out, in)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return
+		}
+		<-ended
+		buf := make([]byte, 32<<10)
+		for total := 0; total < 1<<20; { // more than a FIFO holds
+			_ = in.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			n, err := in.Read(buf)
+			if n > 0 {
+				if _, err := out.Write(buf[:n]); err != nil {
+					return
+				}
+				total += n
 			}
-		} else {
-			// The exit status is unknown. Never report that as success.
-			log.G(pubCtx).WithError(err).WithField("id", w.id).Error("wpar: failed to wait for clogin")
-			exitCode = exitUnknown
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return func() {
+		keeper.Close()
+		// Interrupt the copying, which goes on if there are other writers.
+		if err := in.SetReadDeadline(time.Now()); err != nil && !errors.Is(err, os.ErrClosed) {
+			log.L.WithError(err).Error("wpar: end the relay of the output")
+		}
+		close(ended)
+		<-done
+	}, nil
+}
+
+// feedStdin copies input to the FIFO dst, which the process in the WPAR reads,
+// until either side closes.
+func feedStdin(input *stdinSource, dst string, ended <-chan struct{}) {
+	for {
+		// Opening fails until the process has opened its end.
+		out, err := os.OpenFile(dst, os.O_WRONLY|unix.O_NONBLOCK, 0)
+		if err == nil {
+			input.copyTo(out)
+			return
+		}
+		select {
+		case <-ended:
+			return
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
 
+// exited records the end of the container's process and reports it.
+func (w *WPAR) exited(waitErr error, publisher shim.Publisher, pubCtx context.Context) {
 	now := time.Now()
 	w.mu.Lock()
-	exitCode = signalledExitCode(exitCode, w.signalSent)
+	exitCode := signalledExitCode(exitStatus(waitErr), w.signalSent)
 	w.state = StateDown
 	w.exitCode = exitCode
 	if w.exitedAt.IsZero() {
 		w.exitedAt = now
 	}
-	exitedAt := w.exitedAt
-	pid := w.pid
-	id := w.id
-	waiters := w.waiters
+	exitedAt, pid, waiters := w.exitedAt, w.pid, w.waiters
 	w.waiters = nil
 	w.mu.Unlock()
 
-	_ = w.saveState()
+	if err := w.saveState(); err != nil {
+		log.G(pubCtx).WithError(err).WithField("id", w.id).Error("wpar: cannot record the exit")
+	}
 
 	// Wait for any in-flight Kill (stopwpar) to finish before publishing
 	// TaskExit.  Without this, containerd receives TaskExit while stopwpar is
@@ -802,19 +714,51 @@ func (w *WPAR) waitForProcess(cmd *exec.Cmd, publisher shim.Publisher, pubCtx co
 
 	// Publish the TaskExit event. Without this, ctr run never returns and
 	// CRI never learns that the container exited.
-	if publisher != nil {
-		_ = publisher.Publish(pubCtx, runtime.TaskExitEventTopic, &eventstypes.TaskExit{
-			ContainerID: id,
-			ID:          id,
-			Pid:         pid,
-			ExitStatus:  exitCode,
-			ExitedAt:    timestamppb.New(exitedAt),
-		})
-	}
-
+	publishExit(pubCtx, publisher, w.id, w.id, pid, exitCode, exitedAt)
 	for _, ch := range waiters {
 		close(ch)
 	}
+}
+
+// Exec prepares another process in the WPAR.
+func (w *WPAR) Exec(execID string, proc *specs.Process, io stdio) error {
+	if err := PlanWPARExec(proc, w.plan); err != nil {
+		return err
+	}
+	return w.execs.add(&execProcess{
+		containerID: w.id,
+		execID:      execID,
+		stdio:       io,
+		command: func() (*exec.Cmd, *stdioFiles, error) {
+			return w.command(proc, io, execID)
+		},
+		signal: func(ctx context.Context, cloginPid int, sig unix.Signal) error {
+			pid, err := findContainerProcess(ctx, cloginPid)
+			if err != nil {
+				return fmt.Errorf("signal %d for exec %s: %w", sig, execID, err)
+			}
+			return unix.Kill(pid, sig)
+		},
+		fixStatus: signalledExitCode,
+	})
+}
+
+func (w *WPAR) Execs() *execSet { return &w.execs }
+
+func (w *WPAR) CloseStdin() { w.stdio.input.close() }
+
+// Pids returns all processes of the WPAR, its system processes included.
+func (w *WPAR) Pids() ([]int, error) { return pidsWithRoot("/wpars/" + w.name) }
+
+// Usage returns what the WPAR uses, its system processes included.
+func (w *WPAR) Usage() (containerUsage, error) {
+	pids, err := w.Pids()
+	if err != nil {
+		return containerUsage{}, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.meter.read(pids), nil
 }
 
 // releaseWaiters unblocks any goroutines blocked in Wait(). It is called
@@ -913,92 +857,199 @@ func findContainerProcess(ctx context.Context, cloginPid int) (int, error) {
 	return pid, nil
 }
 
-// Stop issues stopwpar. We do NOT call this before rmwpar — rmwpar -F does its
-// own stop, and a double stop leaves the WPAR Broken.
-func (w *WPAR) Stop(ctx context.Context) error {
-	w.mu.Lock()
-	name := w.name
-	w.mu.Unlock()
-
-	// Run from "/" so the command does not inherit the bundle dir (issue 16).
-	if err := runCmdAt(ctx, "/", "stopwpar", name); err != nil {
-		return fmt.Errorf("stopwpar: %w", err)
-	}
-	return nil
-}
-
-// Delete destroys the WPAR asynchronously and removes the persisted state file.
-//
-// rmwpar -F is run in a detached background goroutine so Delete returns before
-// CRI's 10 s RPC deadline.  It acquires cmdMu before starting rmwpar so it
-// cannot collide with an in-flight stopwpar from Kill.
-//
-// The base directory (/wpars/NAME) and the wpool copy (/wpool/NAME) are only
-// removed once lswpar confirms the WPAR no longer exists.  "No longer exists"
-// means lswpar returns an error (WPAR not found) — every state code including
-// Broken (B) and transitional (T) means it still occupies the directory tree.
+// Delete destroys the WPAR asynchronously, so that it returns before CRI's 10 s
+// RPC deadline. The persisted state remains until the end, for Stop.
 func (w *WPAR) Delete(ctx context.Context) error {
-	w.mu.Lock()
-	name := w.name
-	wpoolDir := w.wpool
-	statFile := statePath(w.bundlePath)
 	done := make(chan struct{})
+	w.mu.Lock()
+	name, wpoolDir := w.name, w.wpool
 	w.teardownDone = done
 	w.mu.Unlock()
-
-	// Remove the state file immediately so the shim does not try to reload a
-	// partially deleted WPAR on restart.
-	_ = os.Remove(statFile)
 
 	// Release any waiters blocked in Wait() so they don't leak goroutines.
 	w.releaseWaiters()
 
-	// Run rmwpar -F in the background.  We hold cmdMu for the duration so
-	// Kill (stopwpar) cannot run concurrently.
 	go func() {
 		defer close(done)
 		bgCtx := context.WithoutCancel(ctx)
-
+		// Kill's stopwpar must not run at the same time.
 		w.cmdMu.Lock()
-		err := runCmdDetached(bgCtx, "rmwpar", "-F", name)
-		w.cmdMu.Unlock()
-		if err != nil {
-			log.G(bgCtx).WithError(err).Warn("wpar: rmwpar -F failed; WPAR may already be gone")
+		defer w.cmdMu.Unlock()
+		if err := removeWPAR(bgCtx, name, wpoolDir); err != nil {
+			log.G(bgCtx).WithError(err).WithField("id", w.id).Error("wpar: removal failed")
+			return
 		}
-		removeWPARDirs(bgCtx, name, wpoolDir)
+		_ = os.Remove(statePath(w.bundlePath))
 	}()
-
 	return nil
 }
 
-// removeWPARDirs removes what rmwpar leaves behind: the base directory and, on
-// the fast path, the /wpool copy (wpoolDir may be empty).
+// removeWPAR stops and removes a WPAR, if it exists, and what rmwpar leaves
+// behind: the entries in /etc/filesystems, the base directory and the copy of
+// the template (wpoolDir may be empty).
 //
-// It does so only once lswpar confirms the WPAR is gone.  An lswpar error (not
-// found) is the success case; any listed state (A, B, T, D …) means the WPAR
-// still owns the tree.  Nothing is removed while a file system is still mounted
-// below the base directory: the removal would descend into it.
-func removeWPARDirs(ctx context.Context, name, wpoolDir string) {
+// rmwpar deletes the files of the WPAR, so it only runs when the volumes of the
+// container are unmounted; the same goes for the removal of the directories.
+//
+// containerd may run the cleanup for a dead shim while the shim, which answers
+// Delete at once, is still at it. The one that comes second waits, and finds
+// nothing to do.
+func removeWPAR(ctx context.Context, name, wpoolDir string) error {
+	unlock, err := lockWPAR(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := endPartitionCommands(name); err != nil {
+		return err
+	}
 	baseDir := "/wpars/" + name
 	if _, err := lswparState(name); err == nil {
-		log.G(ctx).Warn("wpar: WPAR still registered after rmwpar -F; skipping directory removal")
-		return
+		if mounted, err := pathHasMounts(baseDir); err != nil {
+			return err
+		} else if mounted {
+			if err := runCmdDetached(ctx, "stopwpar", "-F", name); err != nil {
+				log.G(ctx).WithError(err).Warn("wpar: stopwpar failed")
+			}
+		}
+		if err := unmountBelow(baseDir); err != nil {
+			return err
+		}
+		if err := runCmdDetached(ctx, "rmwpar", "-F", name); err != nil {
+			return err
+		}
+		if _, err := lswparState(name); err == nil {
+			return fmt.Errorf("WPAR %s still exists after rmwpar", name)
+		}
 	}
-	if hasMounts, err := pathHasMounts(baseDir); err != nil {
-		log.G(ctx).WithError(err).Warn("wpar: mountinfo check failed; skipping directory removal")
-		return
-	} else if hasMounts {
-		log.G(ctx).Warn("wpar: mounts still present under base dir; skipping directory removal")
-		return
+	if err := setFilesystems(name, ""); err != nil {
+		return err
 	}
 	for _, dir := range []string{baseDir, wpoolDir} {
 		if dir == "" {
 			continue
 		}
-		if err := os.RemoveAll(dir); err != nil {
-			log.G(ctx).WithError(err).Warnf("wpar: failed to remove %s", dir)
+		if err := removeTree(dir); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// endPartitionCommands ends what a shim that died has left running for the WPAR
+// or the directory in /wpool called name. An mkwpar that goes on would create
+// the WPAR after its removal.
+func endPartitionCommands(name string) error {
+	// Less than the time that containerd gives the cleanup for a dead shim.
+	deadline := time.Now().Add(100 * time.Second)
+	signalled := map[int]bool{}
+	global, err := statID("/")
+	if err != nil {
+		return err
+	}
+	for {
+		out, err := exec.Command("/usr/bin/ps", "-A", "-o", "pid=", "-o", "args=").Output()
+		if err != nil {
+			return fmt.Errorf("ps: %w", err)
+		}
+		cmds := slices.DeleteFunc(partitionCommands(string(out), name), func(c partitionCommand) bool {
+			// A container can give its processes any name.
+			root, err := statID(filepath.Join("/proc", strconv.Itoa(c.pid), "root"))
+			return err != nil || root != global
+		})
+		if len(cmds) == 0 {
+			return nil
+		}
+		for _, c := range cmds {
+			// mkwpar undoes its work on SIGTERM. The others are left to
+			// finish: ended halfway, they leave the WPAR in transition.
+			if (c.name == "mkwpar" || c.name == "pax") && !signalled[c.pid] {
+				signalled[c.pid] = true
+				_ = unix.Kill(c.pid, unix.SIGTERM)
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s (pid %d) still works on %s", cmds[0].name, cmds[0].pid, name)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// wparLockFile has one byte to lock for each WPAR, at a hash of its name. The
+// file stays open: closing any descriptor of it would release all locks that
+// the process holds.
+var wparLockFile = sync.OnceValues(func() (*os.File, error) {
+	const path = "/var/run/containerd/wpar.lock"
+	if err := os.MkdirAll(filepath.Dir(path), 0o711); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+})
+
+// lockWPAR keeps other processes from removing the WPAR until unlock is
+// called. Within the process, cmdMu does that.
+func lockWPAR(name string) (unlock func(), err error) {
+	f, err := wparLockFile()
+	if err != nil {
+		return nil, fmt.Errorf("open the lock file for WPARs: %w", err)
+	}
+	h := fnv.New32a()
+	h.Write([]byte(name))
+	lk := unix.Flock_t{Type: unix.F_WRLCK, Start: int64(h.Sum32()), Len: 1}
+	if err := unix.FcntlFlock(f.Fd(), unix.F_SETLKW, &lk); err != nil {
+		return nil, fmt.Errorf("lock WPAR %s: %w", name, err)
+	}
+	return func() {
+		lk.Type = unix.F_UNLCK
+		if err := unix.FcntlFlock(f.Fd(), unix.F_SETLK, &lk); err != nil {
+			log.L.WithError(err).Errorf("wpar: unlock WPAR %s", name)
+		}
+	}, nil
+}
+
+// unmountBelow unmounts everything at and below dir, which stopwpar leaves
+// mounted if a process of the host still uses it.
+func unmountBelow(dir string) error {
+	mounted, err := mountPoints()
+	if err != nil {
+		return err
+	}
+	var points []string
+	for mp := range mounted {
+		if mp == dir || strings.HasPrefix(mp, dir+"/") {
+			points = append(points, mp)
+		}
+	}
+	slices.Sort(points)
+	slices.Reverse(points)
+	for _, mp := range points {
+		if err := unmount(mp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanupDeadWPAR removes the WPAR of a shim that died. found is false if the
+// bundle has none.
+func cleanupDeadWPAR(ctx context.Context, bundlePath string) (sf wparStateFile, found bool, err error) {
+	data, err := os.ReadFile(statePath(bundlePath))
+	if errors.Is(err, os.ErrNotExist) {
+		return sf, false, nil
+	}
+	if err != nil {
+		return sf, true, err
+	}
+	if err := json.Unmarshal(data, &sf); err != nil {
+		return sf, true, fmt.Errorf("parse %s: %w", statePath(bundlePath), err)
+	}
+	if err := removeWPAR(ctx, sf.Name, sf.Wpool); err != nil {
+		return sf, true, err
+	}
+	if err := os.Remove(statePath(bundlePath)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return sf, true, err
+	}
+	return sf, true, nil
 }
 
 // pathHasMounts reports whether any mount point in the system mount table is
@@ -1050,11 +1101,6 @@ func runCmdAt(ctx context.Context, dir, name string, args ...string) error {
 		return fmt.Errorf("%s %v: %w\n%s", name, args, err, out.String())
 	}
 	return nil
-}
-
-// runCmd is a convenience wrapper that runs from "/".
-func runCmd(ctx context.Context, name string, args ...string) error {
-	return runCmdAt(ctx, "/", name, args...)
 }
 
 // lswparState queries lswpar for the named WPAR's state.

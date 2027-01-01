@@ -39,6 +39,9 @@ func TestParseRuntimeConfig(t *testing.T) {
 		{name: "host", in: `mode = "host"`, want: RuntimeConfig{Mode: ModeHost}},
 		{name: "host privileged", in: "mode = \"host\"\nprivileged = true", want: RuntimeConfig{Mode: ModeHost, Privileged: true}},
 		{name: "privileged wpar", in: "privileged = true", wantErr: "only valid with mode"},
+		{name: "wpar without a network", in: `network = "none"`, want: RuntimeConfig{Mode: ModeWPAR, Network: NetworkNone}},
+		{name: "unknown network", in: `network = "host"`, wantErr: "unknown network"},
+		{name: "host with a network", in: "mode = \"host\"\nnetwork = \"none\"", wantErr: "only valid with mode"},
 		{name: "unknown mode", in: `mode = "app"`, wantErr: "unknown mode"},
 		{name: "unknown key", in: "mode = \"host\"\nprivilegd = true", wantErr: "privilegd"},
 	} {

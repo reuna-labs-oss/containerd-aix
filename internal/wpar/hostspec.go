@@ -28,7 +28,8 @@ package wpar
 //     AIX "system" group, which owns writable host files), and nosuid,nodev on
 //     every mount, so neither the image nor a volume can supply a setuid
 //     binary or a device node;
-//   - a process group of its own, which Kill signals as a whole.
+//   - an end: when the main process ends, or is killed, the runtime kills every
+//     process whose root is the container's, whatever session it moved to.
 //
 // Everything in the spec that asks for more than that is refused, not
 // ignored. PlanHost is pure, so this policy is unit-tested off AIX.
@@ -38,15 +39,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
-// ErrHostUnsupported wraps every refusal, so callers can map it to
+// ErrUnsupported wraps every refusal, so callers can map it to
 // InvalidArgument.
-var ErrHostUnsupported = errors.New("not supported by the AIX host runtime")
+var ErrUnsupported = errors.New("not supported by the AIX runtime")
 
 // ErrPrivilegeNotGranted is returned, in either mode, for a container that
 // asks for more privilege than its runtime handler grants.
@@ -66,6 +68,11 @@ const (
 
 	// aixNobody is the uid and gid of AIX's "nobody" (-2 as a 32-bit value).
 	aixNobody = 4294967294
+
+	// criHostNamespacesAnnotation is set by the CRI plugin to the namespaces
+	// of the node that the pod asked to share ("pid", "ipc", "pid,ipc" or
+	// ""), in the same way.
+	criHostNamespacesAnnotation = "io.kubernetes.cri.aix-host-namespaces"
 
 	// hostDevDir is replaced by a per-container directory holding only the
 	// device nodes the runtime creates; mounts may go below it.
@@ -113,11 +120,10 @@ type HostMount struct {
 	ReadOnly    bool
 	NoSuid      bool
 	NoDev       bool
-	NoExec      bool
 }
 
 func refuse(format string, a ...any) error {
-	return fmt.Errorf("%s: %w", fmt.Sprintf(format, a...), ErrHostUnsupported)
+	return fmt.Errorf("%s: %w", fmt.Sprintf(format, a...), ErrUnsupported)
 }
 
 // CheckPrivilegeRequest refuses a container whose CRI security context asked
@@ -146,6 +152,27 @@ func CheckPrivilegeRequest(spec *specs.Spec, cfg RuntimeConfig) error {
 	}
 }
 
+// PlanHostExec validates a process to be run in an existing host container with
+// the plan main. It is held to the same rules as the container itself.
+func PlanHostExec(proc *specs.Process, main *HostPlan, cfg RuntimeConfig) (*HostPlan, error) {
+	if proc == nil || len(proc.Args) == 0 {
+		return nil, fmt.Errorf("the process has no args")
+	}
+	if err := checkProcess(proc, cfg); err != nil {
+		return nil, err
+	}
+	p := *main
+	p.Args, p.Env, p.Cwd = proc.Args, proc.Env, proc.Cwd
+	p.UID, p.GID, p.AdditionalGids = proc.User.UID, proc.User.GID, proc.User.AdditionalGids
+	if p.Cwd == "" {
+		p.Cwd = "/"
+	}
+	if err := checkIdentity(&specs.Spec{}, &p, cfg); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 // PlanHost validates spec for host mode and returns the plan. hostname is the
 // node's hostname; a spec asking for a different one is refused, since host
 // mode cannot give a container its own.
@@ -157,9 +184,16 @@ func PlanHost(spec *specs.Spec, cfg RuntimeConfig, hostname string) (*HostPlan, 
 		return nil, fmt.Errorf("spec has no process args")
 	}
 	if err := CheckPrivilegeRequest(spec, cfg); err != nil {
-		return nil, fmt.Errorf("%w: %w", err, ErrHostUnsupported)
+		return nil, fmt.Errorf("%w: %w", err, ErrUnsupported)
 	}
 	if err := checkPlatformSections(spec); err != nil {
+		return nil, err
+	}
+	limits, err := readLimits(spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := limits.refuseHard(); err != nil {
 		return nil, err
 	}
 	if err := checkProcess(spec.Process, cfg); err != nil {
@@ -167,13 +201,6 @@ func PlanHost(spec *specs.Spec, cfg RuntimeConfig, hostname string) (*HostPlan, 
 	}
 	if spec.Hostname != "" && spec.Hostname != hostname {
 		return nil, refuse("hostname %q differs from the node's %q; host mode shares the node's hostname", spec.Hostname, hostname)
-	}
-	if spec.Domainname != "" {
-		return nil, refuse("domainname")
-	}
-	if spec.Hooks != nil && (len(spec.Hooks.Prestart)+len(spec.Hooks.CreateRuntime)+len(spec.Hooks.CreateContainer)+
-		len(spec.Hooks.StartContainer)+len(spec.Hooks.Poststart)+len(spec.Hooks.Poststop) > 0) {
-		return nil, refuse("OCI hooks")
 	}
 
 	p := &HostPlan{
@@ -189,9 +216,6 @@ func PlanHost(spec *specs.Spec, cfg RuntimeConfig, hostname string) (*HostPlan, 
 	if p.Cwd == "" {
 		p.Cwd = "/"
 	}
-	if !filepath.IsAbs(p.Cwd) {
-		return nil, fmt.Errorf("process cwd %q is not absolute", p.Cwd)
-	}
 	if spec.Root != nil {
 		p.ReadonlyRoot = spec.Root.Readonly
 	}
@@ -201,7 +225,7 @@ func PlanHost(spec *specs.Spec, cfg RuntimeConfig, hostname string) (*HostPlan, 
 	}
 
 	for i, m := range spec.Mounts {
-		hm, err := planMount(m, p)
+		hm, err := planMount(m, p.NoSetuid, p.NoDevices)
 		if err != nil {
 			return nil, fmt.Errorf("mount %d (%s): %w", i, m.Destination, err)
 		}
@@ -210,13 +234,27 @@ func PlanHost(spec *specs.Spec, cfg RuntimeConfig, hostname string) (*HostPlan, 
 	return p, nil
 }
 
+// checkPlatformSections refuses, in either mode, the parts of a spec that
+// neither runtime implements.
 func checkPlatformSections(spec *specs.Spec) error {
+	if spec.Linux != nil {
+		// The AIX default spec has no Linux section (pkg/oci). The CRI plugin
+		// adds one to carry the resource limits; anything else in it asks for
+		// namespaces, cgroups, seccomp or masked paths.
+		rest := *spec.Linux
+		rest.Resources = nil
+		if !reflect.DeepEqual(rest, specs.Linux{}) {
+			return refuse("the spec has a Linux section with more than resources (namespaces, cgroups, seccomp, devices)")
+		}
+	}
+	if spec.Domainname != "" {
+		return refuse("domainname")
+	}
+	if h := spec.Hooks; h != nil && (len(h.Prestart)+len(h.CreateRuntime)+len(h.CreateContainer)+
+		len(h.StartContainer)+len(h.Poststart)+len(h.Poststop) > 0) {
+		return refuse("OCI hooks")
+	}
 	switch {
-	case spec.Linux != nil:
-		// The AIX default spec has no Linux section (pkg/oci). One that is
-		// present asks for namespaces, cgroups, seccomp or masked paths,
-		// none of which host mode provides.
-		return refuse("the spec has a Linux section (namespaces, cgroups, seccomp, devices)")
 	case spec.Solaris != nil:
 		return refuse("the spec has a Solaris section")
 	case spec.Windows != nil:
@@ -231,7 +269,29 @@ func checkPlatformSections(spec *specs.Spec) error {
 	return nil
 }
 
+// checkProcess refuses process settings that a host container cannot have.
 func checkProcess(proc *specs.Process, cfg RuntimeConfig) error {
+	if err := checkProcessCommon(proc); err != nil {
+		return err
+	}
+	if c := proc.Capabilities; c != nil {
+		if cfg.Privileged {
+			// A privileged host container keeps every privilege root has;
+			// a capability list would promise a limit that is not applied.
+			return refuse("capabilities on a privileged host container (AIX privilege limits are not implemented)")
+		}
+		// An unprivileged container never runs as root, and a numeric uid
+		// with no user entry holds no AIX privileges, so only sets that
+		// would grant something are refused.
+		if len(c.Effective)+len(c.Permitted)+len(c.Ambient) > 0 {
+			return refuse("capabilities that grant privileges to a non-root host container")
+		}
+	}
+	return nil
+}
+
+// checkProcessCommon refuses process settings neither mode implements.
+func checkProcessCommon(proc *specs.Process) error {
 	switch {
 	case proc.Terminal:
 		return refuse("terminal")
@@ -254,18 +314,8 @@ func checkProcess(proc *specs.Process, cfg RuntimeConfig) error {
 	case proc.ExecCPUAffinity != nil:
 		return refuse("execCPUAffinity")
 	}
-	if c := proc.Capabilities; c != nil {
-		if cfg.Privileged {
-			// A privileged host container keeps every privilege root has;
-			// a capability list would promise a limit that is not applied.
-			return refuse("capabilities on a privileged host container (AIX privilege limits are not implemented)")
-		}
-		// An unprivileged container never runs as root, and a numeric uid
-		// with no user entry holds no AIX privileges, so only sets that
-		// would grant something are refused.
-		if len(c.Effective)+len(c.Permitted)+len(c.Ambient) > 0 {
-			return refuse("capabilities that grant privileges to a non-root host container")
-		}
+	if proc.Cwd != "" && !filepath.IsAbs(proc.Cwd) {
+		return fmt.Errorf("process cwd %q is not absolute", proc.Cwd)
 	}
 	return nil
 }
@@ -297,7 +347,7 @@ func checkIdentity(spec *specs.Spec, p *HostPlan, cfg RuntimeConfig) error {
 
 // planMount accepts only bind-style mounts, which namefs can make, and only
 // the options that mean the same thing on AIX.
-func planMount(m specs.Mount, p *HostPlan) (HostMount, error) {
+func planMount(m specs.Mount, noSetuid, noDevices bool) (HostMount, error) {
 	hm := HostMount{Source: m.Source, Destination: m.Destination}
 	bind := m.Type == "bind" || m.Type == "rbind" || m.Type == "namefs"
 	for _, o := range m.Options {
@@ -313,7 +363,8 @@ func planMount(m specs.Mount, p *HostPlan) (HostMount, error) {
 		case "nodev":
 			hm.NoDev = true
 		case "noexec":
-			hm.NoExec = true
+			// mount(1) of AIX prints a warning, and mounts without it.
+			return HostMount{}, refuse("mount option %q", o)
 		case "suid", "dev", "exec":
 			// Defaults; the tier may still override suid and dev below.
 		case "private", "rprivate":
@@ -343,8 +394,8 @@ func planMount(m specs.Mount, p *HostPlan) (HostMount, error) {
 		// container; a mount below them would land on the host.
 		return HostMount{}, refuse("a mount at or below %s (shared read-only from the host)", sys)
 	}
-	hm.NoSuid = hm.NoSuid || p.NoSetuid
-	hm.NoDev = hm.NoDev || p.NoDevices
+	hm.NoSuid = hm.NoSuid || noSetuid
+	hm.NoDev = hm.NoDev || noDevices
 	return hm, nil
 }
 

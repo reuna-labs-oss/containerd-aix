@@ -16,7 +16,10 @@
 
 package wpar
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestContainerProcess(t *testing.T) {
 	for _, tc := range []struct {
@@ -55,5 +58,25 @@ func TestSignalledExitCode(t *testing.T) {
 		if got := signalledExitCode(tc.code, tc.sent); got != tc.want {
 			t.Errorf("signalledExitCode(%d, %d) = %d, want %d", tc.code, tc.sent, got, tc.want)
 		}
+	}
+}
+
+func TestPartitionCommands(t *testing.T) {
+	const ps = `
+ 10 /usr/bin/perl32 -wT /usr/sbin/mkwpar -n w12 -h box -d /wpars/w12
+ 11 /usr/bin/ksh /usr/sbin/stopwpar -F w12
+ 12 pax -rw -pe . /wpool/w12
+ 13 /usr/bin/perl32 -wT /usr/sbin/mkwpar -n w123
+ 14 /data/containerd-shim-wpar-v1 -id abcw12 -bundle /run/w12
+ 15 vi /tmp/notes about mkwpar w12
+ 16 pax -rw -pe . /wpool/hw12
+ 17 <defunct>
+`
+	want := []partitionCommand{{10, "mkwpar"}, {11, "stopwpar"}, {12, "pax"}}
+	if got := partitionCommands(ps, "w12"); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := partitionCommands(ps, "hw12"); !slices.Equal(got, []partitionCommand{{16, "pax"}}) {
+		t.Errorf("hw12: got %v", got)
 	}
 }

@@ -18,6 +18,7 @@ package wpar
 
 import (
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -104,4 +105,42 @@ func signalledExitCode(exitCode, sent uint32) uint32 {
 		return 128 + sent
 	}
 	return exitCode
+}
+
+// partitionCommand is a running command that changes a WPAR or its files.
+type partitionCommand struct {
+	pid  int
+	name string
+}
+
+// partitionCommands finds the commands that work on the WPAR, or the directory
+// in /wpool, called name in the output of "ps -A -o pid= -o args=".
+func partitionCommands(out, name string) []partitionCommand {
+	var cmds []partitionCommand
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(f[0])
+		if err != nil {
+			continue
+		}
+		// Most are scripts: PERL -wT /usr/sbin/mkwpar -n NAME ...
+		i := slices.IndexFunc(f[1:], func(w string) bool {
+			switch path.Base(w) {
+			case "mkwpar", "startwpar", "stopwpar", "rmwpar", "pax":
+				return true
+			}
+			return false
+		})
+		if i < 0 || i > 2 {
+			continue
+		}
+		args := f[i+2:]
+		if slices.ContainsFunc(args, func(w string) bool { return path.Base(w) == name }) {
+			cmds = append(cmds, partitionCommand{pid: pid, name: path.Base(f[i+1])})
+		}
+	}
+	return cmds
 }

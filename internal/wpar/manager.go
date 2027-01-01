@@ -204,23 +204,38 @@ func (m *Manager) Start(ctx context.Context, params *bootapi.BootstrapParams) (*
 	}, nil
 }
 
-// Stop cleans up after a shim by running stopwpar+rmwpar directly.
+// Stop cleans up after a shim that died: containerd runs "shim delete" when it
+// has lost the connection. Nothing watches the container any more, so its
+// processes are killed, and then its mounts, WPAR and directories are removed.
 //
-// We do NOT re-exec the shim binary with "delete" — that caused the same
-// fork-bomb pattern as Start. Instead we run the WPAR teardown commands
-// directly from cwd "/" so they survive bundle directory deletion (issue 16).
+// The teardown commands run directly, not by a shim started with "delete",
+// which would call Stop again.
 func (m *Manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
-	name := wparName(id)
-
-	// Run all WPAR teardown from "/" to avoid inheriting a deleted cwd.
-	// rmwpar -F stops and destroys the WPAR in one step. If the WPAR is
-	// already gone that is fine — ignore NotFound-style errors.
-	if err := runCmdDetached(ctx, "rmwpar", "-F", name); err != nil {
-		log.G(ctx).WithError(err).Warn("wpar: rmwpar during Stop; WPAR may already be gone")
+	// containerd runs this in the bundle directory, and with -bundle.
+	bundle, err := os.Getwd()
+	if err != nil {
+		return shim.StopStatus{}, err
 	}
-	removeWPARDirs(ctx, name, wpoolBase+"/"+name)
+	if opts, ok := ctx.Value(shim.OptsKey{}).(shim.Opts); ok && opts.BundlePath != "" {
+		bundle = opts.BundlePath
+	}
 
-	return shim.StopStatus{ExitedAt: time.Now()}, nil
+	// How the container ended is unknown, and it did not end well.
+	status := shim.StopStatus{ExitStatus: 128 + sigKILL, ExitedAt: time.Now()}
+
+	pid, found, err := cleanupDeadHostTask(ctx, id, bundle)
+	if found || err != nil {
+		status.Pid = int(pid)
+		return status, err
+	}
+	sf, found, err := cleanupDeadWPAR(ctx, bundle)
+	if found {
+		status.Pid = int(sf.Pid)
+		if !sf.ExitedAt.IsZero() {
+			status.ExitStatus, status.ExitedAt = int(sf.ExitCode), sf.ExitedAt
+		}
+	}
+	return status, err
 }
 
 // waitForSocket polls the socket address until it accepts connections or the

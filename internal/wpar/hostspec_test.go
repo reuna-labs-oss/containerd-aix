@@ -108,7 +108,7 @@ func TestPlanHostSandboxRunsAsNobody(t *testing.T) {
 
 	// The exception is for the pause container only.
 	s.Annotations[criContainerTypeAnnotation] = "container"
-	if _, err := PlanHost(s, hostCfg, testHostname); !errors.Is(err, ErrHostUnsupported) {
+	if _, err := PlanHost(s, hostCfg, testHostname); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("a root workload container must be refused, got %v", err)
 	}
 }
@@ -124,8 +124,8 @@ func TestPlanHostRefuses(t *testing.T) {
 		{"uid 0", hostCfg, func(s *specs.Spec) { s.Process.User.UID = 0 }},
 		{"gid 0", hostCfg, func(s *specs.Spec) { s.Process.User.GID = 0 }},
 		{"supplementary gid 0", hostCfg, func(s *specs.Spec) { s.Process.User.AdditionalGids = []uint32{5, 0} }},
-		{"linux section", hostCfg, func(s *specs.Spec) { s.Linux = &specs.Linux{} }},
-		{"linux section privileged", privHostCfg, func(s *specs.Spec) { s.Linux = &specs.Linux{} }},
+		{"linux section", hostCfg, func(s *specs.Spec) { s.Linux = &specs.Linux{CgroupsPath: "/x"} }},
+		{"linux section privileged", privHostCfg, func(s *specs.Spec) { s.Linux = &specs.Linux{CgroupsPath: "/x"} }},
 		{"solaris section", hostCfg, func(s *specs.Spec) { s.Solaris = &specs.Solaris{} }},
 		{"terminal", hostCfg, func(s *specs.Spec) { s.Process.Terminal = true }},
 		{"umask", hostCfg, func(s *specs.Spec) { s.Process.User.Umask = &zero }},
@@ -168,8 +168,8 @@ func TestPlanHostRefuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := baseSpec()
 			tc.mutate(s)
-			if _, err := PlanHost(s, tc.cfg, testHostname); !errors.Is(err, ErrHostUnsupported) {
-				t.Fatalf("want ErrHostUnsupported, got %v", err)
+			if _, err := PlanHost(s, tc.cfg, testHostname); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("want ErrUnsupported, got %v", err)
 			}
 		})
 	}
@@ -341,7 +341,7 @@ func TestPlanHostRefusesUngrantedPrivilege(t *testing.T) {
 		Annotations: map[string]string{criPrivilegedAnnotation: "true"},
 	}
 	_, err := PlanHost(spec, RuntimeConfig{Mode: ModeHost}, "node")
-	if !errors.Is(err, ErrHostUnsupported) || !errors.Is(err, ErrPrivilegeNotGranted) {
+	if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrPrivilegeNotGranted) {
 		t.Fatalf("want both sentinels, got %v", err)
 	}
 	if _, err := PlanHost(spec, RuntimeConfig{Mode: ModeHost, Privileged: true}, "node"); err != nil {

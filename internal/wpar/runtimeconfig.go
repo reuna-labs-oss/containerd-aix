@@ -43,6 +43,9 @@ const (
 	ModeHost Mode = "host"
 )
 
+// NetworkNone is the value of RuntimeConfig.Network.
+const NetworkNone = "none"
+
 // RuntimeConfig is the per-runtime-handler configuration. It reaches the shim
 // through runtimeoptions.Options.ConfigPath, which comes from containerd's
 // configuration (CRI: runtimes.<handler>.options.ConfigPath; ctr:
@@ -59,6 +62,12 @@ type RuntimeConfig struct {
 	// (the AIX "system" group) and leaves them every privilege root has.
 	// Admission must restrict which pods can use a privileged handler.
 	Privileged bool `toml:"privileged"`
+	// Network says what network the containers of a WPAR handler have. The
+	// only value is "none": a WPAR has a loopback interface of its own, and
+	// nothing else. Every Kubernetes pod on AIX asks for the network of the
+	// node, so without this setting, which accepts that it does not get it,
+	// a WPAR handler refuses pods.
+	Network string `toml:"network"`
 }
 
 // DefaultRuntimeConfig is used when the task has no runtime options.
@@ -119,7 +128,13 @@ func ParseRuntimeConfig(data []byte) (RuntimeConfig, error) {
 		if cfg.Privileged {
 			return RuntimeConfig{}, fmt.Errorf("privileged is only valid with mode = %q", ModeHost)
 		}
+		if cfg.Network != "" && cfg.Network != NetworkNone {
+			return RuntimeConfig{}, fmt.Errorf("unknown network %q (want %q or nothing)", cfg.Network, NetworkNone)
+		}
 	case ModeHost:
+		if cfg.Network != "" {
+			return RuntimeConfig{}, fmt.Errorf("network is only valid with mode = %q; host mode uses the network of the node", ModeWPAR)
+		}
 	default:
 		return RuntimeConfig{}, fmt.Errorf("unknown mode %q (want %q or %q)", cfg.Mode, ModeWPAR, ModeHost)
 	}
